@@ -199,7 +199,8 @@ final class URLSessionBridgeTests: XCTestCase {
   private func createEngine() async throws -> Int {
     let url = try XCTUnwrap(URL(string: serverURL))
     let origin: [Any] = [url.host!, url.port ?? 443]
-    return try await invoke("createEngine", ["http3Origins": [origin]]) as! Int
+    // Early data on, as NativeHttpConfig has it by default, so these tests run on the loader Dart's clients use.
+    return try await invoke("createEngine", ["http3Origins": [origin], "earlyData": true]) as! Int
   }
 
   private func open(

@@ -96,6 +96,12 @@ void main() {
       ['example.test', 443],
     ]);
     expect(args['quicIdleTimeoutSeconds'], isNull);
+    expect(args['earlyData'], isTrue);
+  });
+
+  test('passes whether to allow 0-RTT', () async {
+    await CronetHttpClient.create(const NativeHttpConfig(earlyData: false));
+    expect(plugin.callsTo('createEngine').last.arguments['earlyData'], isFalse);
   });
 
   test('passes the QUIC idle timeout in whole seconds', () async {

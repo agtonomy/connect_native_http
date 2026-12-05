@@ -80,9 +80,17 @@ final class Harness {
   /// `X-Remote-Addr` of each response: the client's address as the server saw it, which differs between connections.
   final remoteAddrs = <String>[];
 
+  /// `X-TLS-Resumed` of each response: whether its connection resumed an earlier TLS session.
+  final resumed = <String>[];
+
+  /// `X-0RTT-Accepted` of each response: whether its HTTP/3 connection accepted early data from the client.
+  final zeroRtt = <String>[];
+
   void recordHeaders(Headers headers) {
     serverProtocols.add(headers.get('x-proto')?.join(',') ?? '');
     remoteAddrs.add(headers.get('x-remote-addr')?.join(',') ?? '');
+    resumed.add(headers.get('x-tls-resumed')?.join(',') ?? '');
+    zeroRtt.add(headers.get('x-0rtt-accepted')?.join(',') ?? '');
   }
 }
 
@@ -116,11 +124,16 @@ Future<(StreamController<ConverseRequest>, StreamIterator<ConverseResponse>)> op
 /// device a connection sometimes lands on HTTP/2 even for an HTTP/3 origin. A client keeps reusing the connection it
 /// has, so each attempt uses a fresh client, closing the ones that got another protocol. Each attempt is that
 /// client's first call, before any Alt-Svc: reaching HTTP/3 shows the client tried QUIC because of http3Origins.
-Future<Harness> harnessNegotiating(String protocol) async {
+Future<Harness> harnessNegotiating(String protocol, {Duration? readIdleTimeout, bool useHttpGet = false}) async {
   final deadline = DateTime.now().add(const Duration(seconds: 5));
   final protocols = <String>[];
   while (true) {
-    final harness = await Harness.create(serverUrl, http3Origins: {Uri.parse(serverUrl)});
+    final harness = await Harness.create(
+      serverUrl,
+      http3Origins: {Uri.parse(serverUrl)},
+      readIdleTimeout: readIdleTimeout,
+      useHttpGet: useHttpGet,
+    );
     await harness.eliza.say(SayRequest(sentence: 'which protocol'), onHeader: harness.recordHeaders);
     final negotiated = harness.serverProtocols.last;
     if (negotiated == protocol) {
@@ -556,5 +569,68 @@ void main() {
     // simulator a 3 s server value was detected in 2.98 s.
     expect(stopwatch.elapsed, lessThan(serverMaxIdle + const Duration(seconds: 2)));
     await requests.close();
+  }, timeout: http3CaseTimeout);
+  // 0-RTT: a client that reached the server before resumes the TLS session on its next connection, and sends GET
+  // requests in its first packet. What matters is a reconnect after a stream died with its path.
+  // With [expectZeroRtt] false it only logs whether the new connection resumed and accepted 0-RTT.
+  Future<void> expectReconnect(Harness h3, String deadAddr, {required bool expectZeroRtt}) async {
+    // A GET (Say has no side effects), so the platform may send it in early data.
+    final res = await h3.eliza.say(
+      SayRequest(sentence: 'after'),
+      signal: TimeoutSignal(const Duration(seconds: 8)),
+      onHeader: h3.recordHeaders,
+    );
+    expect(res.sentence, 'say: after');
+    debugPrint(
+      'reconnect: ${h3.serverProtocols.last} from ${h3.remoteAddrs.last}, '
+      'resumed ${h3.resumed.last}, 0-RTT ${h3.zeroRtt.last}',
+    );
+    expect(h3.serverProtocols.last, 'HTTP/3.0');
+    expect(h3.remoteAddrs.last, isNot(deadAddr), reason: 'the reconnect is a new connection');
+    if (expectZeroRtt) {
+      expect(h3.resumed.last, 'true', reason: 'the new connection resumed the TLS session');
+      expect(h3.zeroRtt.last, 'true', reason: 'the new connection accepted 0-RTT');
+    }
+  }
+
+  testCase('after a dead HTTP/3 path fails a stream, the next GET reconnects with 0-RTT', (_) async {
+    if (skipUnlessHttp3()) {
+      return;
+    }
+    final h3 = await harnessNegotiating('HTTP/3.0', useHttpGet: true);
+    final (requests, responses) = await openQuietConverse(h3);
+    final deadAddr = h3.remoteAddrs.last;
+    addTearDown(() => admin('/unfreeze'));
+    await admin('/freeze?for=60s');
+    // The QUIC idle timeout ends the stream. A timeout code (-1001 on iOS) would also evict the connection, which
+    // moves the client to a fresh URLSession, so the code is logged.
+    final cause = await nativeCause(responses.moveNext());
+    debugPrint('dead HTTP/3 path ended the stream with ${cause.platformCode}: $cause');
+    await requests.close();
+    await admin('/unfreeze');
+    await expectReconnect(h3, deadAddr, expectZeroRtt: true);
+  }, timeout: http3CaseTimeout);
+
+  testCase('after a read-idle timeout on a dead HTTP/3 path, the next GET reconnects', (_) async {
+    // A read-idle timeout shorter than the QUIC idle timeout ends the stream first, and evicts the connection: the
+    // client moves to a fresh URLSession or Cronet engine. Whether that one still resumes with 0-RTT is logged, not
+    // checked: a Cronet engine keeps its TLS sessions to itself.
+    if (skipUnlessHttp3()) {
+      return;
+    }
+    final h3 = await harnessNegotiating(
+      'HTTP/3.0',
+      readIdleTimeout: serverMaxIdle - const Duration(seconds: 1),
+      useHttpGet: true,
+    );
+    final (requests, responses) = await openQuietConverse(h3);
+    final deadAddr = h3.remoteAddrs.last;
+    addTearDown(() => admin('/unfreeze'));
+    await admin('/freeze?for=60s');
+    final cause = await nativeCause(responses.moveNext());
+    expect(cause.platformCode, readIdleTimeoutCode, reason: '$cause');
+    await requests.close();
+    await admin('/unfreeze');
+    await expectReconnect(h3, deadAddr, expectZeroRtt: false);
   }, timeout: http3CaseTimeout);
 }

@@ -41,7 +41,11 @@ class CronetBridge(
     private var nextEngineId = 1
     private var closed = false
 
-    private class EngineOptions(val quicHints: List<Pair<String, Int>>, val quicIdleTimeoutSeconds: Int?)
+    private class EngineOptions(
+        val quicHints: List<Pair<String, Int>>,
+        val quicIdleTimeoutSeconds: Int?,
+        val earlyData: Boolean,
+    )
 
     // One CronetEngine and the calls on it. An engine whose call ran out of time on a quiet connection (see evict) is
     // retired: new calls go to a fresh one, with its own connections, and the retired one shuts down once its last call
@@ -148,6 +152,8 @@ class CronetBridge(
                 val options = EngineOptions(
                     (args["quicHints"] as List<List<Any>>?).orEmpty().map { it[0] as String to it[1] as Int },
                     args["quicIdleTimeoutSeconds"] as Int?,
+                    // Absent: Cronet's default, 0-RTT on. Dart always sends it.
+                    args["earlyData"] as Boolean? ?: true,
                 )
                 executor.execute {
                     try {
@@ -217,11 +223,13 @@ class CronetBridge(
         for ((host, port) in options.quicHints) {
             builder.addQuicHint(host, port, port)
         }
+        // 0-RTT: a resumed QUIC connection sends GET and HEAD requests with its first packet. Chromium sends no other
+        // method in early data (BidirectionalStreamQuicImpl::Start), and Cronet has it on by default.
+        val quic = QuicOptions.builder().enableTlsZeroRtt(options.earlyData)
         if (options.quicIdleTimeoutSeconds != null) {
-            builder.setQuicOptions(
-                QuicOptions.builder().setIdleConnectionTimeoutSeconds(options.quicIdleTimeoutSeconds.toLong()),
-            )
+            quic.setIdleConnectionTimeoutSeconds(options.quicIdleTimeoutSeconds.toLong())
         }
+        builder.setQuicOptions(quic)
         return builder.build()
     }
 

@@ -18,6 +18,7 @@ final class NativeHttpConfig {
     this.readIdleTimeout,
     this.deadlineStep,
     this.evictOnDeadline = false,
+    this.earlyData = true,
     this.onResponse,
   });
 
@@ -74,6 +75,23 @@ final class NativeHttpConfig {
   /// starts later, so on a healthy connection the client's deadline usually fires before the server's
   /// `deadline_exceeded` arrives, and the connection is evicted for nothing.
   final bool evictOnDeadline;
+
+  /// Whether a new HTTP/3 connection to a server this client has reached before may resume the earlier TLS session
+  /// and carry its first requests in 0-RTT (TLS early data), saving the round trip of the handshake. This matters most
+  /// when a connection dies, for example on a QUIC idle timeout, and the next call has to dial again.
+  ///
+  /// Only `GET` and `HEAD` requests go in early data, on both platforms: Connect unary calls with `useHttpGet` (for
+  /// methods marked `NO_SIDE_EFFECTS`). Early data can be replayed, so the platforms don't send other methods in it,
+  /// and a `POST`, which every stream is, waits for the handshake. The server must accept 0-RTT (in quic-go,
+  /// `quic.Config.Allow0RTT`).
+  ///
+  /// - **iOS:** iOS 26 and later. Sets `URLSessionConfiguration.enablesEarlyData`, and `usesClassicLoadingMode` to
+  ///   false, since only URLSession's newer loader sends early data. Earlier versions send none.
+  /// - **Android:** Cronet's `QuicOptions.enableTlsZeroRtt`, which Cronet otherwise has on by default too.
+  /// - **A connection evicted** after a call ran out of time (see [readIdleTimeout] and [evictOnDeadline]) moves new
+  ///   calls to a fresh `URLSession` or Cronet engine. A Cronet engine keeps its TLS sessions to itself (Chromium's
+  ///   `QuicSessionPool`), so the fresh one has none to resume. See the README for what URLSession does.
+  final bool earlyData;
 
   /// Called with each response's headers, before its body is read. An exception it throws goes to
   /// `FlutterError.onError`, and the call goes on.

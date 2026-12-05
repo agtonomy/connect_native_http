@@ -152,6 +152,8 @@ found or verified with the tests in this package.
   - The pings keep healthy connections open, and they keep UDP flows alive through NATs and load balancers. An AWS
     NLB, for example, drops a UDP flow after 120 s of silence.
 - **Send `Alt-Svc` on HTTP/2 responses** (`h3=":<port>"`) for clients that weren't configured with the origin.
+- **Accept 0-RTT** (in quic-go, `quic.Config.Allow0RTT`, which `http3.Server` sets only when given no config), so a
+  client that reconnects sends its first `GET` without waiting for the handshake. See "0-RTT on reconnect".
 
 **Observability**
 
@@ -168,6 +170,7 @@ found or verified with the tests in this package.
 | Certificates | System trust store | System trust store; QUIC only with certificates that chain to a public root |
 | Negotiated protocol | Not exposed (`NativeHttpResponseInfo.protocol` is `null`) | `h2` or `quic/1+spdy/3` (HTTP/3) |
 | QUIC idle timeout | No setting; the server's advertised value applies | `NativeHttpConfig.quicIdleTimeout`, in whole seconds |
+| 0-RTT (`earlyData`, on by default) | iOS 26 and later, `GET` and `HEAD` only; turns on URLSession's newer loader | `GET` and `HEAD` only; Cronet's default too |
 | Read-idle timeout | `NativeHttpConfig.readIdleTimeout`, through `URLRequest.timeoutInterval`. Without one, a task that receives nothing for a day fails | `NativeHttpConfig.readIdleTimeout`, through a timer in the bridge. None without one |
 | HTTP/1.1 and `http://` | Left to URLSession; not tested | Not carried: Cronet's `BidirectionalStream` fails a call unless HTTP/2 or HTTP/3 is negotiated (`net::ERR_FAILED`), and takes only `https://` URLs (`net::ERR_DISALLOWED_URL_SCHEME`) |
 | Redirects | Followed only for requests without a body; otherwise the 3xx response is returned, since a streamed body can't be resent | Not tested |
@@ -204,6 +207,28 @@ timeout, or a deadline with `evictOnDeadline` (see "Calls that run out of time")
   connection.
 - With `deadlineStep`, the server answers a deadline with `deadline_exceeded` a step before the client's own
   deadline, and the client stays on the same connection.
+
+### 0-RTT on reconnect
+
+When a connection dies, for example on a QUIC idle timeout, the next call dials a new one. With `earlyData` (on by
+default), a client that has reached the server before resumes the TLS session and sends its first requests in 0-RTT,
+with the handshake's first packet, rather than one round trip later.
+
+- **Only `GET` and `HEAD` go in early data.** An attacker can replay early data, so neither platform sends other
+  methods in it: Chromium's `BidirectionalStreamQuicImpl::Start` allows only safe methods and Cronet exposes no override,
+  and URLSession's early data covers `GET` and `HEAD`. For Connect that means unary calls with `useHttpGet`, for methods
+  marked `NO_SIDE_EFFECTS`. Streams are `POST`s: a reconnecting stream still resumes the session, but waits for the
+  handshake to finish.
+- **iOS:** iOS 26 and later. The bridge sets `URLSessionConfiguration.enablesEarlyData`, and `usesClassicLoadingMode`
+  to false, since an Apple engineer says early data only works in the newer loader
+  ([Apple Developer Forums](https://developer.apple.com/forums/thread/798480)). Earlier versions keep the classic
+  loader and send no early data.
+- **Android:** Cronet's `QuicOptions.enableTlsZeroRtt`, on by default in Cronet too. Over HTTP/2 neither platform sends
+  early data; Chromium keeps TLS 1.3 early data over TCP off (`kEnableTLS13EarlyData`).
+- **Eviction:** after a read-idle timeout or a deadline evicts a connection, new calls go to a fresh `URLSession` or
+  Cronet engine. Each Cronet engine keeps its own TLS sessions, so the fresh one has none to resume.
+- **The server:** must accept 0-RTT (see "Server and infrastructure requirements"). The test server reports in
+  `X-TLS-Resumed` whether a connection resumed a session and in `X-0RTT-Accepted` whether it accepted early data.
 
 ### QUIC idle timeout vs HTTP/2 keepalive pings
 
@@ -294,7 +319,10 @@ Neither platform finishes a stream on its own while the client still has its req
   URLSession's race even locally, so a single fallback is logged rather than failed.
 
   The script starts the server with a 3 s idle timeout and 1 s pings. Over HTTP/3 (iOS) the tests also check two
-  things: a quiet stream outlives the idle timeout, and a frozen path fails an open stream within it.
+  things: a quiet stream outlives the idle timeout, and a frozen path fails an open stream within it. They also check
+  0-RTT on reconnect: after a frozen path fails a stream, on the QUIC idle timeout or on a read-idle timeout that
+  evicts the connection, the next `GET` goes out on a new connection. After the idle timeout it must have resumed the
+  TLS session and accepted 0-RTT; after an eviction, whether it did is logged.
 
   The read-idle timeout is tested over HTTP/2 on both platforms. On iOS each of these cases freezes the server's UDP
   first, so URLSession falls back to TCP as it would where UDP is blocked. The server reports each call's client

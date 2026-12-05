@@ -44,6 +44,7 @@ final class UrlSessionHttpClient extends ChannelHttpClient {
       'http3Origins': [
         for (final origin in config.http3Origins) [origin.host, origin.port],
       ],
+      'earlyData': config.earlyData,
     });
     return UrlSessionHttpClient._(engineId, config);
   }

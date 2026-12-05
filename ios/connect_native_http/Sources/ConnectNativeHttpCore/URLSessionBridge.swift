@@ -36,12 +36,14 @@ public final class URLSessionBridge {
     // Replaced after a call times out, so new calls dial a fresh connection; see `evictConnection`.
     var urlSession: URLSession
     let http3Origins: Set<String>
+    let earlyData: Bool
     // When `urlSession` last received anything from each origin ("host:port"), in uptime nanoseconds.
     var lastReceived: [String: UInt64] = [:]
 
-    init(urlSession: URLSession, http3Origins: Set<String>) {
+    init(urlSession: URLSession, http3Origins: Set<String>, earlyData: Bool) {
       self.urlSession = urlSession
       self.http3Origins = http3Origins
+      self.earlyData = earlyData
     }
   }
 
@@ -98,10 +100,15 @@ public final class URLSessionBridge {
         guard origin.count == 2 else { throw BadArgument(name: "http3Origins") }
         return "\(origin[0])".lowercased() + ":\(origin[1])"
       }
+      let value = args["earlyData"]
+      guard value == nil || value is NSNull || value is Bool else { throw BadArgument(name: "earlyData") }
+      // Absent: URLSession's default, the classic loader without early data. Dart always sends it.
+      let earlyData = value as? Bool ?? false
       queue.async {
         let id = self.nextSessionId
         self.nextSessionId += 1
-        self.sessions[id] = Session(urlSession: self.makeURLSession(), http3Origins: Set(origins))
+        self.sessions[id] = Session(
+          urlSession: self.makeURLSession(earlyData: earlyData), http3Origins: Set(origins), earlyData: earlyData)
         reply(.success(id))
       }
     case "shutdownEngine":
@@ -177,8 +184,11 @@ public final class URLSessionBridge {
     ["callId": callId, "type": "failed", "domain": domain, "code": code, "message": message]
   }
 
-  private func makeURLSession() -> URLSession {
+  private func makeURLSession(earlyData: Bool) -> URLSession {
     let configuration = URLSessionConfiguration.ephemeral
+    if earlyData {
+      Self.enableEarlyData(configuration)
+    }
     // URLSession fails a task that receives nothing for this long. Its default of 60 s would end a quiet stream or a
     // long-running unary call; callers bound calls with deadlines, or set the client's read-idle timeout.
     configuration.timeoutIntervalForRequest = Self.sessionIdleTimeout
@@ -186,6 +196,18 @@ public final class URLSessionBridge {
     // the delegate to decide, so certificate checks are left entirely to the network stack.
     let delegate = trustedRoots.isEmpty ? Delegate(bridge: self) : TrustingDelegate(bridge: self)
     return URLSession(configuration: configuration, delegate: delegate, delegateQueue: delegateQueue)
+  }
+
+  /// Lets a resumed HTTP/3 connection send `GET` and `HEAD` requests in 0-RTT, on iOS 26 and later. Only URLSession's
+  /// newer loader sends early data: `enablesEarlyData` does nothing in classic loading mode. The SDK check keeps the
+  /// package building with Xcode releases before 26 (Swift 6.2), which lack both properties.
+  static func enableEarlyData(_ configuration: URLSessionConfiguration) {
+    #if compiler(>=6.2)
+      if #available(iOS 26.0, macOS 26.0, *) {
+        configuration.usesClassicLoadingMode = false
+        configuration.enablesEarlyData = true
+      }
+    #endif
   }
 
   /// The `URLRequest.timeoutInterval` for a read-idle timeout of `ms` milliseconds, or nil for the session's.
@@ -332,7 +354,7 @@ public final class URLSessionBridge {
     if let heard = session.lastReceived[c.origin], heard > c.lastReceived {
       return
     }
-    session.urlSession = makeURLSession()
+    session.urlSession = makeURLSession(earlyData: session.earlyData)
     session.lastReceived = [:]
     old.finishTasksAndInvalidate()
   }

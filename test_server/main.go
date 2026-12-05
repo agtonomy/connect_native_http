@@ -23,6 +23,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -118,16 +119,28 @@ func main() {
 }
 
 // quicConfig writes a qlog trace of every connection to $QLOGDIR when it is set, which shows the server's side of a
-// handshake: when each packet arrived and when it answered.
+// handshake: when each packet arrived and when it answered. It accepts 0-RTT, so a client that resumes a session can
+// send its first requests with its first packet; http3.Server does too when it is given no config.
 func quicConfig(maxIdle, keepAlive time.Duration) *quic.Config {
-	return &quic.Config{MaxIdleTimeout: maxIdle, KeepAlivePeriod: keepAlive, Tracer: qlog.DefaultConnectionTracer}
+	return &quic.Config{
+		MaxIdleTimeout:  maxIdle,
+		KeepAlivePeriod: keepAlive,
+		Allow0RTT:       true,
+		Tracer:          qlog.DefaultConnectionTracer,
+	}
 }
+
+// quicConnKey holds a request's QUIC connection, for protocolHeaders to report whether it accepted 0-RTT.
+type quicConnKey struct{}
 
 func newHTTP3Server(handler http.Handler, tlsConfig *tls.Config, quicConfig *quic.Config) *http3.Server {
 	return &http3.Server{
 		Handler:    handler,
 		TLSConfig:  http3.ConfigureTLSConfig(tlsConfig.Clone()),
 		QUICConfig: quicConfig,
+		ConnContext: func(ctx context.Context, c *quic.Conn) context.Context {
+			return context.WithValue(ctx, quicConnKey{}, c)
+		},
 	}
 }
 
@@ -149,13 +162,25 @@ func newElizaMux() *http.ServeMux {
 
 // protocolHeaders logs each request and reports the protocol it arrived on in X-Proto, which is how tests check
 // for HTTP/3 on clients that don't expose the negotiated protocol, and the client's address in X-Remote-Addr, which
-// tells a test whether two calls shared a connection. HTTP/2 responses also advertise HTTP/3.
+// tells a test whether two calls shared a connection. X-TLS-Resumed says whether the connection resumed an earlier TLS
+// session, and X-0RTT-Accepted whether an HTTP/3 connection accepted early data (0-RTT) from the client. Both are
+// per connection: a request on a connection that accepted 0-RTT may itself have been sent after the handshake.
+// HTTP/2 responses also advertise HTTP/3.
 func protocolHeaders(next http.Handler, altSvc string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		log.Printf("%s %s %s from %s", r.Proto, r.Method, r.URL.Path, r.RemoteAddr)
+		resumed, zeroRTT := false, false
+		if r.TLS != nil {
+			resumed = r.TLS.DidResume
+		}
+		if c, ok := r.Context().Value(quicConnKey{}).(*quic.Conn); ok {
+			zeroRTT = c.ConnectionState().Used0RTT
+		}
+		log.Printf("%s %s %s from %s (resumed %t, 0-RTT %t)", r.Proto, r.Method, r.URL.Path, r.RemoteAddr, resumed, zeroRTT)
 		w.Header().Set("X-Proto", r.Proto)
 		w.Header().Set("X-Method", r.Method)
 		w.Header().Set("X-Remote-Addr", r.RemoteAddr)
+		w.Header().Set("X-TLS-Resumed", strconv.FormatBool(resumed))
+		w.Header().Set("X-0RTT-Accepted", strconv.FormatBool(zeroRTT))
 		if r.ProtoMajor < 3 && altSvc != "" {
 			w.Header().Set("Alt-Svc", altSvc)
 		}

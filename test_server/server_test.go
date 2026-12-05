@@ -475,3 +475,56 @@ func TestAltSvcOnlyOnTCPResponses(t *testing.T) {
 		}
 	}
 }
+
+// A client that resumes a session sends its first request in 0-RTT, and the server accepts it and says so.
+func TestResumedConnectionAccepts0RTT(t *testing.T) {
+	dir := t.TempDir()
+	cert, err := writeCertificates(dir, []string{"localhost", "127.0.0.1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	caDER, err := os.ReadFile(filepath.Join(dir, "ca.der"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ca, err := x509.ParseCertificate(caDER)
+	if err != nil {
+		t.Fatal(err)
+	}
+	roots := x509.NewCertPool()
+	roots.AddCert(ca)
+	udp, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := protocolHeaders(newElizaMux(), "")
+	server := newHTTP3Server(handler, newTLSConfig(cert), quicConfig(30*time.Second, 5*time.Second))
+	go func() { _ = server.Serve(udp) }()
+	t.Cleanup(func() { _ = server.Close() })
+
+	// Shared by both transports, so the second one can resume the first one's session.
+	tlsConfig := &tls.Config{RootCAs: roots, ClientSessionCache: tls.NewLRUClientSessionCache(4)}
+	get := func(method string) (resumed, zeroRTT string) {
+		t.Helper()
+		transport := &http3.Transport{TLSClientConfig: tlsConfig}
+		defer transport.Close()
+		req, err := http.NewRequestWithContext(timeoutContext(t), method, "https://"+udp.LocalAddr().String()+"/", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := transport.RoundTrip(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.Copy(io.Discard, res.Body)
+		_ = res.Body.Close()
+		return res.Header.Get("X-TLS-Resumed"), res.Header.Get("X-0RTT-Accepted")
+	}
+
+	if resumed, zeroRTT := get(http.MethodGet); resumed != "false" || zeroRTT != "false" {
+		t.Fatalf("first connection: X-TLS-Resumed %q, X-0RTT-Accepted %q; want false, false", resumed, zeroRTT)
+	}
+	if resumed, zeroRTT := get(http3.MethodGet0RTT); resumed != "true" || zeroRTT != "true" {
+		t.Fatalf("resumed connection: X-TLS-Resumed %q, X-0RTT-Accepted %q; want true, true", resumed, zeroRTT)
+	}
+}

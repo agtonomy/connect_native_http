@@ -41,6 +41,7 @@ final class CronetHttpClient extends ChannelHttpClient {
         for (final origin in config.http3Origins) [origin.host, origin.port],
       ],
       'quicIdleTimeoutSeconds': idle?.inSeconds,
+      'earlyData': config.earlyData,
     });
     return CronetHttpClient._(engineId, config);
   }
