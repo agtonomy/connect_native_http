@@ -572,8 +572,7 @@ void main() {
   }, timeout: http3CaseTimeout);
   // 0-RTT: a client that reached the server before resumes the TLS session on its next connection, and sends GET
   // requests in its first packet. What matters is a reconnect after a stream died with its path.
-  // With [expectZeroRtt] false it only logs whether the new connection resumed and accepted 0-RTT.
-  Future<void> expectReconnect(Harness h3, String deadAddr, {required bool expectZeroRtt}) async {
+  Future<void> expectZeroRttReconnect(Harness h3, String deadAddr) async {
     // A GET (Say has no side effects), so the platform may send it in early data.
     final res = await h3.eliza.say(
       SayRequest(sentence: 'after'),
@@ -587,10 +586,8 @@ void main() {
     );
     expect(h3.serverProtocols.last, 'HTTP/3.0');
     expect(h3.remoteAddrs.last, isNot(deadAddr), reason: 'the reconnect is a new connection');
-    if (expectZeroRtt) {
-      expect(h3.resumed.last, 'true', reason: 'the new connection resumed the TLS session');
-      expect(h3.zeroRtt.last, 'true', reason: 'the new connection accepted 0-RTT');
-    }
+    expect(h3.resumed.last, 'true', reason: 'the new connection resumed the TLS session');
+    expect(h3.zeroRtt.last, 'true', reason: 'the new connection accepted 0-RTT');
   }
 
   testCase('after a dead HTTP/3 path fails a stream, the next GET reconnects with 0-RTT', (_) async {
@@ -602,19 +599,18 @@ void main() {
     final deadAddr = h3.remoteAddrs.last;
     addTearDown(() => admin('/unfreeze'));
     await admin('/freeze?for=60s');
-    // The QUIC idle timeout ends the stream. A timeout code (-1001 on iOS) would also evict the connection, which
-    // moves the client to a fresh URLSession, so the code is logged.
+    // The QUIC idle timeout ends the stream; iOS reports it as NSURLErrorNetworkConnectionLost (-1005).
     final cause = await nativeCause(responses.moveNext());
     debugPrint('dead HTTP/3 path ended the stream with ${cause.platformCode}: $cause');
     await requests.close();
     await admin('/unfreeze');
-    await expectReconnect(h3, deadAddr, expectZeroRtt: true);
+    await expectZeroRttReconnect(h3, deadAddr);
   }, timeout: http3CaseTimeout);
 
-  testCase('after a read-idle timeout on a dead HTTP/3 path, the next GET reconnects', (_) async {
-    // A read-idle timeout shorter than the QUIC idle timeout ends the stream first, and evicts the connection: the
-    // client moves to a fresh URLSession or Cronet engine. Whether that one still resumes with 0-RTT is logged, not
-    // checked: a Cronet engine keeps its TLS sessions to itself.
+  testCase('after a read-idle timeout on a dead HTTP/3 path, the next GET reconnects with 0-RTT', (_) async {
+    // A read-idle timeout shorter than the QUIC idle timeout ends the stream first. Over HTTP/3 that evicts nothing:
+    // QUIC's idle timeout then closes the dead connection, and the next call dials a new one on the same URLSession or
+    // Cronet engine, which still has the TLS session to resume.
     if (skipUnlessHttp3()) {
       return;
     }
@@ -630,7 +626,9 @@ void main() {
     final cause = await nativeCause(responses.moveNext());
     expect(cause.platformCode, readIdleTimeoutCode, reason: '$cause');
     await requests.close();
+    // The path stays dead until QUIC's idle timeout has closed the connection; unfrozen earlier, it would carry on.
+    await Future<void>.delayed(serverMaxIdle + const Duration(seconds: 1));
     await admin('/unfreeze');
-    await expectReconnect(h3, deadAddr, expectZeroRtt: false);
+    await expectZeroRttReconnect(h3, deadAddr);
   }, timeout: http3CaseTimeout);
 }

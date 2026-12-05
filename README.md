@@ -106,6 +106,16 @@ NativeHttpConfig(
   a fresh `URLSession` or `CronetEngine`, which dials its own connections. Calls already on the old one are not
   canceled. They finish there, and it is released after the last one ends. Several calls that run out of time on the
   same connection evict it once.
+- **Except over HTTP/3.** QUIC's idle timeout closes a dead connection by itself, and the next call dials a new one
+  in the same `URLSession` or engine, which resumes the TLS session with 0-RTT (see "0-RTT on reconnect"). A fresh one
+  would have no TLS sessions, so a call that ran out of time over HTTP/3 evicts nothing. Until the idle timeout fires,
+  new calls can still go out on the dead connection, and they fail with it. The bridges tell HTTP/3 from the
+  protocol Cronet reports with the response headers, and on iOS from task metrics (`networkProtocolName`), which
+  URLSession reports only at a task's end, so for a call still open the client goes by the protocol of the latest
+  task to the same origin that ended. Right after a fallback from HTTP/3 to HTTP/2 that can still say HTTP/3, until a
+  call on the new connection ends. Android goes by the call's own protocol, and evicts when it is not yet known.
+  Since nothing moves new calls off a dead HTTP/3 connection before the idle timeout, keep that short, with pings
+  (see "Dead connections").
 
 ## Server and infrastructure requirements
 
@@ -225,15 +235,14 @@ with the handshake's first packet, rather than one round trip later.
   loader and send no early data.
 - **Android:** Cronet's `QuicOptions.enableTlsZeroRtt`, on by default in Cronet too. Over HTTP/2 neither platform sends
   early data; Chromium keeps TLS 1.3 early data over TCP off (`kEnableTLS13EarlyData`).
-- **Eviction loses the TLS sessions.** After a read-idle timeout or a deadline evicts a connection, new calls go to a
-  fresh `URLSession` or Cronet engine, and neither shares TLS sessions with the old one (in Chromium they live in
-  each engine's `QuicSessionPool`). The integration tests measured both cases on an iOS 27 simulator:
-  - QUIC's idle timeout ended a stream on a frozen path with `NSURLErrorNetworkConnectionLost` (-1005), which
-    doesn't evict. The next `GET` resumed the session and was accepted in 0-RTT.
-  - A read-idle timeout (-1001) ended the same stream first and evicted. The next `GET` did a full handshake.
-
-  So where reconnect latency matters, let the server's QUIC idle timeout notice a dead HTTP/3 path, and keep any
-  read-idle timeout longer than it.
+- **Evictions would lose the TLS sessions.** A fresh `URLSession` or Cronet engine shares none with the old one (in
+  Chromium they live in each engine's `QuicSessionPool`), and `URLSession.flush` doesn't move new calls off a dead
+  connection, so HTTP/3 connections aren't evicted (see "Calls that run out of time"). Measured on an iOS 27
+  simulator:
+  - QUIC's idle timeout ended a stream on a frozen path with `NSURLErrorNetworkConnectionLost` (-1005). The next
+    `GET` resumed the session and was accepted in 0-RTT.
+  - When an eviction still replaced the URLSession after a read-idle timeout (-1001), the next `GET` did a full
+    handshake.
 - **The server:** must accept 0-RTT (see "Server and infrastructure requirements"). The test server reports in
   `X-TLS-Resumed` whether a connection resumed a session and in `X-0RTT-Accepted` whether it accepted early data.
 
@@ -327,9 +336,8 @@ Neither platform finishes a stream on its own while the client still has its req
 
   The script starts the server with a 3 s idle timeout and 1 s pings. Over HTTP/3 (iOS) the tests also check two
   things: a quiet stream outlives the idle timeout, and a frozen path fails an open stream within it. They also check
-  0-RTT on reconnect: after a frozen path fails a stream, on the QUIC idle timeout or on a read-idle timeout that
-  evicts the connection, the next `GET` goes out on a new connection. After the idle timeout it must have resumed the
-  TLS session and accepted 0-RTT; after an eviction, it didn't resume, which is logged.
+  0-RTT on reconnect: after a frozen path fails a stream, on the QUIC idle timeout or on a read-idle timeout, the next
+  `GET` goes out on a new connection that resumed the TLS session and accepted 0-RTT.
 
   The read-idle timeout is tested over HTTP/2 on both platforms. On iOS each of these cases freezes the server's UDP
   first, so URLSession falls back to TCP as it would where UDP is blocked. The server reports each call's client

@@ -39,6 +39,8 @@ public final class URLSessionBridge {
     let earlyData: Bool
     // When `urlSession` last received anything from each origin ("host:port"), in uptime nanoseconds.
     var lastReceived: [String: UInt64] = [:]
+    // The protocol of `urlSession`'s latest task to each origin that reported metrics, such as "h2" or "h3".
+    var protocols: [String: String] = [:]
 
     init(urlSession: URLSession, http3Origins: Set<String>, earlyData: Bool) {
       self.urlSession = urlSession
@@ -53,6 +55,8 @@ public final class URLSessionBridge {
     // The URLSession the call's task runs in.
     var urlSession: URLSession?
     var origin = ""
+    // The protocol the call's task used ("h2", "h3"), once its metrics have come.
+    var networkProtocol: String?
     // When the call last received anything, or started, in uptime nanoseconds.
     var lastReceived = URLSessionBridge.now()
     var task: URLSessionTask!
@@ -234,9 +238,7 @@ public final class URLSessionBridge {
       // URLRequest holds one value per name; addValue joins repeated headers with commas, as RFC 9110 allows.
       request.addValue(h[1], forHTTPHeaderField: h[0])
     }
-    let port = target.port ?? (target.scheme == "http" ? 80 : 443)
-    // Lowercased, as Dart's Uri gives the hosts in http3Origins; URL keeps the case the caller wrote.
-    let origin = "\((target.host ?? "").lowercased()):\(port)"
+    let origin = Self.origin(of: target)
     request.assumesHTTP3Capable = session.http3Origins.contains(origin)
     // The request's read-idle timeout: URLSession fails the task once it has received nothing for this long, with
     // NSURLErrorTimedOut.
@@ -262,6 +264,13 @@ public final class URLSessionBridge {
     calls[callId] = c
     callsByTask[c.task] = c
     c.task.resume()
+  }
+
+  /// "host:port" of `url`, for telling which calls share connections. Lowercased, as Dart's Uri gives the hosts in
+  /// http3Origins; URL keeps the case the caller wrote.
+  static func origin(of url: URL) -> String {
+    let port = url.port ?? (url.scheme == "http" ? 80 : 443)
+    return "\((url.host ?? "").lowercased()):\(port)"
   }
 
   private static func writeAll(_ data: Data, to output: OutputStream) {
@@ -318,6 +327,18 @@ public final class URLSessionBridge {
     emit(["callId": c.callId, "type": "data", "data": data])
   }
 
+  // Records which protocol a task used. URLSession reports it only in a task's metrics, at its end, and doesn't say
+  // whether those come before or after the task completes, so the session also keeps the latest per origin.
+  fileprivate func didCollect(_ metrics: URLSessionTaskMetrics, for task: URLSessionTask, in urlSession: URLSession) {
+    guard let name = metrics.transactionMetrics.last?.networkProtocolName,
+      let url = task.originalRequest?.url
+    else { return }
+    callsByTask[task]?.networkProtocol = name
+    if let session = sessions.values.first(where: { $0.urlSession === urlSession }) {
+      session.protocols[Self.origin(of: url)] = name
+    }
+  }
+
   fileprivate func didComplete(_ task: URLSessionTask, error: Error?) {
     guard let c = callsByTask.removeValue(forKey: task) else { return }
     calls.removeValue(forKey: c.callId)
@@ -343,6 +364,10 @@ public final class URLSessionBridge {
     emit(failure(c.callId, domain: error.domain, code: error.code, message: error.localizedDescription))
   }
 
+  // Over HTTP/3 a call that ran out of time evicts nothing: QUIC's idle timeout closes a dead connection by itself, and
+  // the next call then dials a new one in the same URLSession, which resumes its TLS session with 0-RTT. A fresh
+  // URLSession would have none to resume.
+  //
   // A call that ran out of time (its read-idle timeout, or its deadline) may be stuck on a dead connection.
   // It is taken to be if nothing has arrived from the call's origin, on any call, since the call last received
   // anything; otherwise only that call was slow. URLSession pools connections per session and has no call that closes
@@ -351,11 +376,17 @@ public final class URLSessionBridge {
   // once.
   private func evictConnection(of c: Call) {
     guard let session = sessions[c.engineId], let old = c.urlSession, session.urlSession === old else { return }
+    // A call still open has no metrics yet, so it goes by the latest task to its origin that ended. After a fallback
+    // from HTTP/3 to HTTP/2 that stays "h3" until a task on the new connection ends.
+    if (c.networkProtocol ?? session.protocols[c.origin])?.hasPrefix("h3") == true {
+      return
+    }
     if let heard = session.lastReceived[c.origin], heard > c.lastReceived {
       return
     }
     session.urlSession = makeURLSession(earlyData: session.earlyData)
     session.lastReceived = [:]
+    session.protocols = [:]
     old.finishTasksAndInvalidate()
   }
 
@@ -411,6 +442,10 @@ private class Delegate: NSObject, URLSessionDataDelegate {
 
   func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
     bridge?.didReceive(data, for: dataTask)
+  }
+
+  func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
+    bridge?.didCollect(metrics, for: task, in: session)
   }
 
   func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {

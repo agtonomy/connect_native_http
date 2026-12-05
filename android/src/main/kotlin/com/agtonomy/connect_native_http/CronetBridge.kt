@@ -77,6 +77,9 @@ class CronetBridge(
 
         // When the call last received anything from the server, or started, for its read-idle timeout.
         var lastReceived = System.nanoTime()
+
+        // The protocol Cronet negotiated for the call, once its response headers have come.
+        var protocol: String? = null
         var readIdleTimer: ScheduledFuture<*>? = null
 
         // No request body is written before Cronet reports the stream ready, which is what lets Dart treat a
@@ -323,6 +326,10 @@ class CronetBridge(
         c.pool.lastReceived[c.origin] = now
     }
 
+    // Over HTTP/3 a call that ran out of time evicts nothing: QUIC's idle timeout closes a dead connection by itself,
+    // and the next call then dials a new one on the same engine, which resumes its TLS session with 0-RTT. A fresh
+    // engine would have none to resume.
+    //
     // A call that ran out of time (its read-idle timeout, or its deadline) may be stuck on a dead connection.
     // It is taken to be if nothing has arrived from the call's origin, on any call, since the call last received
     // anything; otherwise only that call was slow. Cronet has no call that closes one connection, so the engine's
@@ -331,6 +338,10 @@ class CronetBridge(
     private fun evict(c: Call) {
         val engine = engines[c.engineId] ?: return
         if (engine.current !== c.pool || engine.shuttingDown) {
+            return
+        }
+        // Only the call's own protocol says which connection it is on; before its headers it is unknown.
+        if (isHttp3(c.protocol)) {
             return
         }
         val heard = c.pool.lastReceived[c.origin]
@@ -455,6 +466,7 @@ class CronetBridge(
 
         override fun onResponseHeadersReceived(stream: BidirectionalStream, info: UrlResponseInfo) {
             received(c)
+            c.protocol = info.negotiatedProtocol
             emit(mapOf(
                 "callId" to c.callId,
                 "type" to "headers",
@@ -532,5 +544,8 @@ class CronetBridge(
 
         // Chromium's net::ERR_TIMED_OUT (net/base/net_error_list.h), reported for a read idle timeout.
         const val ERR_TIMED_OUT = -7
+
+        // Cronet reports HTTP/3 as "h3", or with older QUIC versions as "quic/1+spdy/3" and the like.
+        fun isHttp3(protocol: String?) = protocol != null && (protocol.startsWith("h3") || protocol.startsWith("quic"))
     }
 }
