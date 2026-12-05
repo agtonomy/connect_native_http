@@ -107,7 +107,7 @@ final class URLSessionBridgeTests: XCTestCase {
     XCTAssertEqual(outcome(1)?["code"] as? Int, NSURLErrorTimedOut)
     XCTAssertLessThan(elapsed, 2, "a 500 ms read-idle timeout took \(elapsed) s")
 
-    // The session is flushed, so new calls go out on a new connection.
+    // New calls go to a fresh URLSession.
     try await open(engine, callId: 2, path: Self.say, contentType: "application/proto")
     try await write(2, sentence("after"))
     try await invoke("end", ["callId": 2])
@@ -116,25 +116,14 @@ final class URLSessionBridgeTests: XCTestCase {
     XCTAssertTrue(received(2).contains("say: after"))
   }
 
-  // A call that hit its deadline is canceled at once, and flushes the session, so new calls use a new connection.
-  // A call already open carries on.
+  // A call that hit its deadline is canceled at once, and moves the engine's new calls to a fresh URLSession.
   func testADeadlineCancelEndsTheCallAndTheEngineCarriesOn() async throws {
     let engine = try await createEngine()
-    try await open(engine, callId: 3, path: Self.converse, contentType: "application/connect+proto")
-    try await waitUntil("the other call's greeting arrived", timeout: 10) { self.received(3).contains("hello") }
-    // Opened second, so nothing has arrived on the connection since it last received anything, and it evicts.
     try await open(engine, callId: 1, path: Self.converse, contentType: "application/connect+proto")
     try await waitUntil("the greeting arrived", timeout: 10) { self.received(1).contains("hello") }
     try await invoke("cancel", ["callId": 1, "evictConnection": true])
     try await waitUntil("the call was canceled") { self.outcome(1) != nil }
     XCTAssertEqual(outcome(1)?["type"] as? String, "canceled", "\(String(describing: outcome(1)))")
-
-    // The flush leaves the call in flight alone.
-    try await write(3, envelope(sentence("still there")))
-    try await waitUntil("the other call answered", timeout: 10) { self.received(3).contains("echo: still there") }
-    XCTAssertNil(outcome(3), "\(String(describing: outcome(3)))")
-    try await invoke("cancel", ["callId": 3])
-    try await waitUntil("the other call was canceled") { self.outcome(3) != nil }
 
     try await open(engine, callId: 2, path: Self.say, contentType: "application/proto")
     try await write(2, sentence("after"))

@@ -33,35 +33,25 @@ public final class URLSessionBridge {
   private var nextSessionId = 1
 
   private final class Session {
-    let urlSession: URLSession
+    // Replaced after a call times out, so new calls dial a fresh connection; see `evictConnection`.
+    var urlSession: URLSession
     let http3Origins: Set<String>
-    // Counts the session's evictions (see `evictConnection`); a call belongs to the generation it started in.
-    var generation = 0
-    // Set while `urlSession.flush` runs after an eviction. Tasks of calls opened meanwhile start once it has finished,
-    // so they don't go out on the connection being evicted; their request body already buffers.
-    var flushing = false
-    var pendingTasks: [URLSessionTask] = []
-    // When the current generation last received anything from each origin ("host:port"), in uptime nanoseconds.
+    let earlyData: Bool
+    // When `urlSession` last received anything from each origin ("host:port"), in uptime nanoseconds.
     var lastReceived: [String: UInt64] = [:]
 
-    init(urlSession: URLSession, http3Origins: Set<String>) {
+    init(urlSession: URLSession, http3Origins: Set<String>, earlyData: Bool) {
       self.urlSession = urlSession
       self.http3Origins = http3Origins
-    }
-
-    func startPendingTasks() {
-      flushing = false
-      let tasks = pendingTasks
-      pendingTasks = []
-      tasks.forEach { $0.resume() }
+      self.earlyData = earlyData
     }
   }
 
   private final class Call {
     let callId: Int
     var engineId = 0
-    // The session's generation when the call started.
-    var generation = 0
+    // The URLSession the call's task runs in.
+    var urlSession: URLSession?
     var origin = ""
     // When the call last received anything, or started, in uptime nanoseconds.
     var lastReceived = URLSessionBridge.now()
@@ -117,16 +107,14 @@ public final class URLSessionBridge {
       queue.async {
         let id = self.nextSessionId
         self.nextSessionId += 1
-        self.sessions[id] = Session(urlSession: self.makeURLSession(earlyData: earlyData), http3Origins: Set(origins))
+        self.sessions[id] = Session(
+          urlSession: self.makeURLSession(earlyData: earlyData), http3Origins: Set(origins), earlyData: earlyData)
         reply(.success(id))
       }
     case "shutdownEngine":
       let engineId: Int = try arg(args, "engineId")
       queue.async {
-        guard let session = self.sessions.removeValue(forKey: engineId) else { return }
-        session.urlSession.finishTasksAndInvalidate()
-        // A flush may never complete once the session is invalidated; its tasks still run, or fail, on their own.
-        session.startPendingTasks()
+        self.sessions.removeValue(forKey: engineId)?.urlSession.finishTasksAndInvalidate()
       }
       reply(.success(nil))
     case "open":
@@ -258,7 +246,7 @@ public final class URLSessionBridge {
 
     let c = Call(callId: callId)
     c.engineId = engineId
-    c.generation = session.generation
+    c.urlSession = session.urlSession
     c.origin = origin
     if hasBody {
       var input: InputStream?
@@ -273,11 +261,7 @@ public final class URLSessionBridge {
     }
     calls[callId] = c
     callsByTask[c.task] = c
-    if session.flushing {
-      session.pendingTasks.append(c.task)
-    } else {
-      c.task.resume()
-    }
+    c.task.resume()
   }
 
   private static func writeAll(_ data: Data, to output: OutputStream) {
@@ -315,7 +299,7 @@ public final class URLSessionBridge {
   private func received(_ c: Call) {
     let now = Self.now()
     c.lastReceived = now
-    if let session = sessions[c.engineId], session.generation == c.generation {
+    if let session = sessions[c.engineId], session.urlSession === c.urlSession {
       session.lastReceived[c.origin] = now
     }
   }
@@ -361,30 +345,18 @@ public final class URLSessionBridge {
 
   // A call that ran out of time (its read-idle timeout, or its deadline) may be stuck on a dead connection.
   // It is taken to be if nothing has arrived from the call's origin, on any call, since the call last received
-  // anything; otherwise only that call was slow. URLSession has no call that closes one connection, but `flush` makes
-  // future requests use new connections while keeping the session, and with it the TLS sessions a new HTTP/3
-  // connection resumes with 0-RTT. Tasks already on the old connection finish there. Tasks of calls opened while the
-  // flush runs start once it has finished. Calls that time out together on the same dead connection evict it once.
+  // anything; otherwise only that call was slow. URLSession pools connections per session and has no call that closes
+  // one, so the engine's new calls go to a fresh URLSession, which dials its own connections. The old one finishes the
+  // tasks it still has, and is then released. Calls that time out together on the same dead connection replace it
+  // once.
   private func evictConnection(of c: Call) {
-    guard let session = sessions[c.engineId], session.generation == c.generation else { return }
+    guard let session = sessions[c.engineId], let old = c.urlSession, session.urlSession === old else { return }
     if let heard = session.lastReceived[c.origin], heard > c.lastReceived {
       return
     }
-    session.generation += 1
+    session.urlSession = makeURLSession(earlyData: session.earlyData)
     session.lastReceived = [:]
-    session.flushing = true
-    // Only the latest flush starts the waiting tasks: they must not go out before the flush that came after them. A
-    // timer starts them too, should the flush not report back, so no call waits on it indefinitely.
-    let generation = session.generation
-    let start = {
-      if session.generation == generation && session.flushing {
-        session.startPendingTasks()
-      }
-    }
-    session.urlSession.flush { [weak self] in
-      self?.queue.async(execute: start)
-    }
-    queue.asyncAfter(deadline: .now() + Self.flushWaitLimit, execute: start)
+    old.finishTasksAndInvalidate()
   }
 
   fileprivate func serverTrust(_ challenge: URLAuthenticationChallenge) -> (
@@ -403,9 +375,6 @@ public final class URLSessionBridge {
 
   // 64 KiB, the bound pair's buffer: how much request body may wait for URLSession to read it.
   private static let bodyBufferBytes = 64 * 1024
-
-  // How long calls opened during an eviction's flush wait for it to report back before they start anyway.
-  private static let flushWaitLimit: DispatchTimeInterval = .seconds(1)
 
   // A day: in effect no read-idle timeout, for requests that don't set one.
   private static let sessionIdleTimeout: TimeInterval = 24 * 60 * 60

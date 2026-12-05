@@ -102,14 +102,10 @@ NativeHttpConfig(
   - **Without a step,** the server enforces the same deadline, but its clock starts later. On a healthy connection the
     client's deadline usually fires first, and with `evictOnDeadline` alone the connection would be evicted for
     nothing.
-- **A dead connection is evicted.** Neither stack can close a single connection.
-  - **iOS:** the client calls `URLSession.flush`, which makes future requests use new connections and keeps the
-    session, with the TLS sessions an HTTP/3 reconnect resumes with 0-RTT. Calls opened while the flush runs wait for
-    it.
-  - **Android:** the client moves its new calls to a fresh `CronetEngine`, which dials its own connections. The old
-    one is released after its last call ends.
-  - Calls already on the old connection are not canceled; they finish there. Several calls that run out of time on
-    the same connection evict it once.
+- **A dead connection is evicted.** Neither stack can close a single connection, so the client moves its new calls to
+  a fresh `URLSession` or `CronetEngine`, which dials its own connections. Calls already on the old one are not
+  canceled. They finish there, and it is released after the last one ends. Several calls that run out of time on the
+  same connection evict it once.
 
 ## Server and infrastructure requirements
 
@@ -229,13 +225,14 @@ with the handshake's first packet, rather than one round trip later.
   loader and send no early data.
 - **Android:** Cronet's `QuicOptions.enableTlsZeroRtt`, on by default in Cronet too. Over HTTP/2 neither platform sends
   early data; Chromium keeps TLS 1.3 early data over TCP off (`kEnableTLS13EarlyData`).
-- **After a dead path, on iOS:** QUIC's idle timeout ended a stream on a frozen path with
-  `NSURLErrorNetworkConnectionLost` (-1005), and a read-idle timeout (-1001) ended it with an eviction. Either way
-  the next `GET` resumed the session and was accepted in 0-RTT, since an eviction flushes the `URLSession` rather than
-  replacing it.
-- **After an eviction, on Android:** new calls go to a fresh Cronet engine, which has none of the old one's TLS
-  sessions (Chromium keeps them in each engine's `QuicSessionPool`), so its first connection does a full handshake.
-  Where reconnect latency matters there, let the server's QUIC idle timeout notice a dead HTTP/3 path, and keep any
+- **Eviction loses the TLS sessions.** After a read-idle timeout or a deadline evicts a connection, new calls go to a
+  fresh `URLSession` or Cronet engine, and neither shares TLS sessions with the old one (in Chromium they live in
+  each engine's `QuicSessionPool`). The integration tests measured both cases on an iOS 27 simulator:
+  - QUIC's idle timeout ended a stream on a frozen path with `NSURLErrorNetworkConnectionLost` (-1005), which
+    doesn't evict. The next `GET` resumed the session and was accepted in 0-RTT.
+  - A read-idle timeout (-1001) ended the same stream first and evicted. The next `GET` did a full handshake.
+
+  So where reconnect latency matters, let the server's QUIC idle timeout notice a dead HTTP/3 path, and keep any
   read-idle timeout longer than it.
 - **The server:** must accept 0-RTT (see "Server and infrastructure requirements"). The test server reports in
   `X-TLS-Resumed` whether a connection resumed a session and in `X-0RTT-Accepted` whether it accepted early data.
@@ -332,7 +329,7 @@ Neither platform finishes a stream on its own while the client still has its req
   things: a quiet stream outlives the idle timeout, and a frozen path fails an open stream within it. They also check
   0-RTT on reconnect: after a frozen path fails a stream, on the QUIC idle timeout or on a read-idle timeout that
   evicts the connection, the next `GET` goes out on a new connection. After the idle timeout it must have resumed the
-  TLS session and accepted 0-RTT, after an eviction too.
+  TLS session and accepted 0-RTT; after an eviction, it didn't resume, which is logged.
 
   The read-idle timeout is tested over HTTP/2 on both platforms. On iOS each of these cases freezes the server's UDP
   first, so URLSession falls back to TCP as it would where UDP is blocked. The server reports each call's client
