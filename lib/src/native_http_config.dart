@@ -89,8 +89,9 @@ final class NativeHttpConfig {
   ///   false, since only URLSession's newer loader sends early data. Earlier versions send none.
   /// - **Android:** Cronet's `QuicOptions.enableTlsZeroRtt`, which Cronet otherwise has on by default too.
   /// - **A connection evicted** after a call ran out of time (see [readIdleTimeout] and [evictOnDeadline]) moves new
-  ///   calls to a fresh `URLSession` or Cronet engine. A Cronet engine keeps its TLS sessions to itself (Chromium's
-  ///   `QuicSessionPool`), so the fresh one has none to resume. See the README for what URLSession does.
+  ///   calls to a fresh `URLSession` or Cronet engine, which has none of the old one's TLS sessions: its first
+  ///   connection does a full handshake. A stream that QUIC's idle timeout ends doesn't evict, so the next call
+  ///   resumes with 0-RTT.
   final bool earlyData;
 
   /// Called with each response's headers, before its body is read. An exception it throws goes to

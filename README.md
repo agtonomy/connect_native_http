@@ -225,8 +225,15 @@ with the handshake's first packet, rather than one round trip later.
   loader and send no early data.
 - **Android:** Cronet's `QuicOptions.enableTlsZeroRtt`, on by default in Cronet too. Over HTTP/2 neither platform sends
   early data; Chromium keeps TLS 1.3 early data over TCP off (`kEnableTLS13EarlyData`).
-- **Eviction:** after a read-idle timeout or a deadline evicts a connection, new calls go to a fresh `URLSession` or
-  Cronet engine. Each Cronet engine keeps its own TLS sessions, so the fresh one has none to resume.
+- **Eviction loses the TLS sessions.** After a read-idle timeout or a deadline evicts a connection, new calls go to a
+  fresh `URLSession` or Cronet engine, and neither shares TLS sessions with the old one (in Chromium they live in
+  each engine's `QuicSessionPool`). The integration tests measured both cases on an iOS 27 simulator:
+  - QUIC's idle timeout ended a stream on a frozen path with `NSURLErrorNetworkConnectionLost` (-1005), which
+    doesn't evict. The next `GET` resumed the session and was accepted in 0-RTT.
+  - A read-idle timeout (-1001) ended the same stream first and evicted. The next `GET` did a full handshake.
+
+  So where reconnect latency matters, let the server's QUIC idle timeout notice a dead HTTP/3 path, and keep any
+  read-idle timeout longer than it.
 - **The server:** must accept 0-RTT (see "Server and infrastructure requirements"). The test server reports in
   `X-TLS-Resumed` whether a connection resumed a session and in `X-0RTT-Accepted` whether it accepted early data.
 
@@ -322,7 +329,7 @@ Neither platform finishes a stream on its own while the client still has its req
   things: a quiet stream outlives the idle timeout, and a frozen path fails an open stream within it. They also check
   0-RTT on reconnect: after a frozen path fails a stream, on the QUIC idle timeout or on a read-idle timeout that
   evicts the connection, the next `GET` goes out on a new connection. After the idle timeout it must have resumed the
-  TLS session and accepted 0-RTT; after an eviction, whether it did is logged.
+  TLS session and accepted 0-RTT; after an eviction, it didn't resume, which is logged.
 
   The read-idle timeout is tested over HTTP/2 on both platforms. On iOS each of these cases freezes the server's UDP
   first, so URLSession falls back to TCP as it would where UDP is blocked. The server reports each call's client
