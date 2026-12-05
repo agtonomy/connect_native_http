@@ -602,8 +602,8 @@ void main() {
     final deadAddr = h3.remoteAddrs.last;
     addTearDown(() => admin('/unfreeze'));
     await admin('/freeze?for=60s');
-    // The QUIC idle timeout ends the stream. A timeout code (-1001 on iOS) would also evict the connection, which
-    // moves the client to a fresh URLSession, so the code is logged.
+    // The QUIC idle timeout ends the stream. A timeout code (-1001 on iOS) would also evict the connection, so the code
+    // is logged.
     final cause = await nativeCause(responses.moveNext());
     debugPrint('dead HTTP/3 path ended the stream with ${cause.platformCode}: $cause');
     await requests.close();
@@ -612,9 +612,9 @@ void main() {
   }, timeout: http3CaseTimeout);
 
   testCase('after a read-idle timeout on a dead HTTP/3 path, the next GET reconnects', (_) async {
-    // A read-idle timeout shorter than the QUIC idle timeout ends the stream first, and evicts the connection: the
-    // client moves to a fresh URLSession or Cronet engine. Whether that one still resumes with 0-RTT is logged, not
-    // checked: a Cronet engine keeps its TLS sessions to itself.
+    // A read-idle timeout shorter than the QUIC idle timeout ends the stream first, and evicts the connection. On iOS
+    // the client flushes its URLSession, which keeps its TLS sessions, so the reconnect resumes with 0-RTT. Cronet
+    // moves to a fresh engine, which has none, so on Android it is only logged.
     if (skipUnlessHttp3()) {
       return;
     }
@@ -631,6 +631,6 @@ void main() {
     expect(cause.platformCode, readIdleTimeoutCode, reason: '$cause');
     await requests.close();
     await admin('/unfreeze');
-    await expectReconnect(h3, deadAddr, expectZeroRtt: false);
+    await expectReconnect(h3, deadAddr, expectZeroRtt: io.Platform.isIOS);
   }, timeout: http3CaseTimeout);
 }

@@ -53,8 +53,9 @@ final class NativeHttpConfig {
   /// - **The failure:** a `ConnectException` with code `unavailable`, whose cause is a [NativeHttpException] with
   ///   that `platformCode`.
   /// - **The connection:** if nothing has arrived from the call's origin, on any call, since the call last received
-  ///   anything, the connection is taken to be dead. The client moves new calls to a fresh `URLSession` or Cronet
-  ///   engine, so they dial a new connection, and lets the calls already on the old one finish there.
+  ///   anything, the connection is taken to be dead. New calls dial a new connection: on iOS the client flushes its
+  ///   `URLSession`, and on Android it moves them to a fresh Cronet engine. Calls already on the old connection finish
+  ///   there.
   final Duration? readIdleTimeout;
 
   /// How much shorter a deadline the server gets than the call's own. connect-dart sends a call's deadline in
@@ -69,7 +70,7 @@ final class NativeHttpConfig {
 
   /// Whether a call that hits its deadline on the client moves new calls off its connection, as a [readIdleTimeout]
   /// does: if nothing has arrived from the call's origin, on any call, since the call last received anything, new
-  /// calls go to a fresh `URLSession` or Cronet engine. Calls already on the old connection are not canceled.
+  /// calls dial a new connection. Calls already on the old connection are not canceled.
   ///
   /// Use it with [deadlineStep]. Without one, the server enforces the same deadline as the client, but its clock
   /// starts later, so on a healthy connection the client's deadline usually fires before the server's
@@ -88,10 +89,9 @@ final class NativeHttpConfig {
   /// - **iOS:** iOS 26 and later. Sets `URLSessionConfiguration.enablesEarlyData`, and `usesClassicLoadingMode` to
   ///   false, since only URLSession's newer loader sends early data. Earlier versions send none.
   /// - **Android:** Cronet's `QuicOptions.enableTlsZeroRtt`, which Cronet otherwise has on by default too.
-  /// - **A connection evicted** after a call ran out of time (see [readIdleTimeout] and [evictOnDeadline]) moves new
-  ///   calls to a fresh `URLSession` or Cronet engine, which has none of the old one's TLS sessions: its first
-  ///   connection does a full handshake. A stream that QUIC's idle timeout ends doesn't evict, so the next call
-  ///   resumes with 0-RTT.
+  /// - **A connection evicted** after a call ran out of time (see [readIdleTimeout] and [evictOnDeadline]): on iOS the
+  ///   client flushes its `URLSession`, which keeps its TLS sessions, so the next connection still resumes with 0-RTT.
+  ///   On Android new calls move to a fresh Cronet engine, which has none: its first connection does a full handshake.
   final bool earlyData;
 
   /// Called with each response's headers, before its body is read. An exception it throws goes to
