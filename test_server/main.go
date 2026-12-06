@@ -23,6 +23,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -149,13 +150,18 @@ func newElizaMux() *http.ServeMux {
 
 // protocolHeaders logs each request and reports the protocol it arrived on in X-Proto, which is how tests check
 // for HTTP/3 on clients that don't expose the negotiated protocol, and the client's address in X-Remote-Addr, which
-// tells a test whether two calls shared a connection. HTTP/2 responses also advertise HTTP/3.
+// tells a test whether two calls shared a connection. X-TLS-Resumed is "true" when the connection's TLS handshake
+// resumed an earlier session (a ticket from a previous connection) instead of a full handshake, "false" otherwise,
+// and absent without TLS. HTTP/2 responses also advertise HTTP/3.
 func protocolHeaders(next http.Handler, altSvc string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		log.Printf("%s %s %s from %s", r.Proto, r.Method, r.URL.Path, r.RemoteAddr)
+		log.Printf("%s %s %s from %s (TLS resumed: %t)", r.Proto, r.Method, r.URL.Path, r.RemoteAddr, r.TLS != nil && r.TLS.DidResume)
 		w.Header().Set("X-Proto", r.Proto)
 		w.Header().Set("X-Method", r.Method)
 		w.Header().Set("X-Remote-Addr", r.RemoteAddr)
+		if r.TLS != nil {
+			w.Header().Set("X-TLS-Resumed", strconv.FormatBool(r.TLS.DidResume))
+		}
 		if r.ProtoMajor < 3 && altSvc != "" {
 			w.Header().Set("Alt-Svc", altSvc)
 		}

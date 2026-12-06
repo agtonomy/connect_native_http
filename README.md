@@ -106,6 +106,12 @@ NativeHttpConfig(
   a fresh `URLSession` or `CronetEngine`, which dials its own connections. Calls already on the old one are not
   canceled. They finish there, and it is released after the last one ends. Several calls that run out of time on the
   same connection evict it once.
+  - **On iOS, `URLSession.reset()` and `flush()` don't do this.** Apple documents both as making future requests use
+    a new socket. Against the test server, the next call stayed on the old connection every time. That held over
+    HTTP/2 and HTTP/3, with ephemeral and default configurations, whether the connection had a call open or was idle,
+    on macOS and in the iOS simulator. `ConnectionResetTests` measures this.
+  - **The fresh session's first connection doesn't resume TLS.** It does a full handshake. A session's TLS session
+    cache isn't shared with another session, and URLSession has no setting for it.
 
 ## Server and infrastructure requirements
 
@@ -268,6 +274,8 @@ Neither platform finishes a stream on its own while the client still has its req
       clients already have. It drops what they send and what the server writes, then closes them. Connections opened
       later work, so a client that dials again gets through.
     - `POST /unfreeze` ends both.
+  - It reports each call's client address in `X-Remote-Addr`, and whether the connection's TLS handshake resumed an
+    earlier session in `X-TLS-Resumed`.
   - Its own tests (`go test ./...`) check it over HTTP/3, including the idle timeout, pings and freezing, and check
     the TCP freeze over HTTP/2.
   - It creates a CA in `test_server/certs/` on first start and reuses it, so a device only has to trust it once.
@@ -313,12 +321,14 @@ Neither platform finishes a stream on its own while the client still has its req
     canceled or its connection fails; a redirect of a request with a body is returned, not followed; shutting a
     session down lets its calls finish and refuses new ones; a read-idle timeout fails a quiet call with
     `NSURLErrorTimedOut`, and the engine's next call works; a call canceled at its deadline ends at once, and the
-    engine's next call works. The script runs them on the simulator. For a quick loop on the Mac, against a running
-    test server:
+    engine's next call works. `ConnectionResetTests` compares a fresh session with `URLSession.reset()` and `flush()`
+    for moving calls off a connection, and prints a table. Its HTTP/2 cases use a second server without HTTP/3, on
+    port 8444, which the script also starts. The script runs them on the simulator. For a quick loop on the Mac,
+    against running test servers (the HTTP/2 cases are skipped without `SERVER_H2_URL`):
 
     ```bash
     cd ios/connect_native_http && CONNECT_NATIVE_HTTP_CORE_ONLY=1 SERVER_URL=https://localhost:8443 \
-      SERVER_CA=../../test_server/certs/ca.der swift test
+      SERVER_H2_URL=https://localhost:8444 SERVER_CA=../../test_server/certs/ca.der swift test
     ```
 
   - **Android (`android/src/androidTest`, instrumented):** writes sent before Cronet is ready go out once it is; a
