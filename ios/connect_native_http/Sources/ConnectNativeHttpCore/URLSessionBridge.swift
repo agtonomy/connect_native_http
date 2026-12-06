@@ -324,7 +324,9 @@ public final class URLSessionBridge {
   // A call that ran out of time (its read-idle timeout, or its deadline) may be stuck on a dead connection.
   // It is taken to be if nothing has arrived from the call's origin, on any call, since the call last received
   // anything; otherwise only that call was slow. URLSession pools connections per session and has no call that closes
-  // one, so the engine's new calls go to a fresh URLSession, which dials its own connections. The old one finishes the
+  // one, and reset() and flush() leave new calls on the same connection despite their documentation, whether it is
+  // busy or idle, over HTTP/2 and HTTP/3 (ConnectionResetTests). So the engine's new calls go to a fresh URLSession,
+  // which dials its own connections. The old one finishes the
   // tasks it still has, and is then released. Calls that time out together on the same dead connection replace it
   // once.
   private func evictConnection(of c: Call) {

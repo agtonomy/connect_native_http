@@ -58,7 +58,8 @@ final class ConnectionResetTests: XCTestCase {
     var newConnection: Bool { c.addr != a.addr }
     var row: String {
       [
-        protocolName, configuration.rawValue, busy ? "busy" : "idle", strategy.rawValue, String(format: "%.1f", strategyMs),
+        protocolName, configuration.rawValue, busy ? "busy" : "idle", strategy.rawValue,
+        String(format: "%.1f", strategyMs),
         "A: \(a.summary)", "C: \(c.summary)", "D: \(d.summary)",
         "C new conn: \(newConnection)", "D reuses C: \(d.addr == c.addr)", "B: \(streamOutcome)",
       ].joined(separator: " | ")
@@ -78,7 +79,7 @@ final class ConnectionResetTests: XCTestCase {
   }
 
   override class func tearDown() {
-    print("ConnectionResetTests results (protocol | configuration | busy/idle | strategy | strategy ms | A | C | D | ...):")
+    print("ConnectionResetTests (protocol | configuration | busy/idle | strategy | strategy ms | A | C | D | ...):")
     for row in results.sorted() {
       print("  \(row)")
     }
