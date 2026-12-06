@@ -7,15 +7,16 @@ import XCTest
 // flight, to HTTP/3, or to TLS session resumption. These tests find out against test_server/, which reports each
 // call's client address (X-Remote-Addr: the connection) and whether its TLS handshake resumed (X-TLS-Resumed).
 //
-// For each strategy, configuration and protocol:
+// For each strategy, configuration and protocol, busy and idle:
 //   1. A unary call A opens a connection.
-//   2. a bidi stream B opens on it and stays open.
+//   2. Busy only: a bidi stream B opens on it and stays open, as calls stuck on a dead connection would.
 //   3. The strategy runs.
 //   4. A unary call C, then D, go out.
-//   5. B sends "bye" and must still get its answer.
-// An eviction needs C on a new connection and B unharmed; it would ideally resume TLS on C. D shows whether the
-// session settles on C's connection afterwards. The results are printed as a table; only the control (nothing done) and
-// what an eviction must guarantee are asserted, so the table always comes out.
+//   5. Busy only: B sends "bye" and must still get its answer.
+// An eviction needs C on a new connection while the old one is busy, and B unharmed; it would ideally resume TLS on C.
+// D shows whether the session settles on C's connection afterwards. The results are printed as a table. Only the
+// control (nothing done) and the bridge's current strategy, a fresh session, are asserted; reset and flush are
+// reported.
 //
 // HTTP/3 goes to SERVER_URL with assumesHTTP3Capable. HTTP/2 goes to SERVER_H2_URL, a server without HTTP/3, so no
 // Alt-Svc moves the session to QUIC partway through; those cases are skipped without it.
@@ -50,13 +51,14 @@ final class ConnectionResetTests: XCTestCase {
     let a: Response
     let c: Response
     let d: Response
+    let busy: Bool
     let strategyMs: Double
     let streamOutcome: String
 
     var newConnection: Bool { c.addr != a.addr }
     var row: String {
       [
-        protocolName, configuration.rawValue, strategy.rawValue, String(format: "%.1f", strategyMs),
+        protocolName, configuration.rawValue, busy ? "busy" : "idle", strategy.rawValue, String(format: "%.1f", strategyMs),
         "A: \(a.summary)", "C: \(c.summary)", "D: \(d.summary)",
         "C new conn: \(newConnection)", "D reuses C: \(d.addr == c.addr)", "B: \(streamOutcome)",
       ].joined(separator: " | ")
@@ -76,7 +78,7 @@ final class ConnectionResetTests: XCTestCase {
   }
 
   override class func tearDown() {
-    print("ConnectionResetTests results (protocol | configuration | strategy | strategy ms | A | C | D | ...):")
+    print("ConnectionResetTests results (protocol | configuration | busy/idle | strategy | strategy ms | A | C | D | ...):")
     for row in results.sorted() {
       print("  \(row)")
     }
@@ -96,23 +98,31 @@ final class ConnectionResetTests: XCTestCase {
 
   private func runAll(protocolName: String, url: String, http3: Bool) async throws {
     for configuration in Configuration.allCases {
-      for strategy in Strategy.allCases {
-        let result = try await measure(
-          strategy, configuration, protocolName: protocolName, url: try XCTUnwrap(URL(string: url)), http3: http3)
-        Self.results.append(result.row)
-        let label = "\(protocolName) \(configuration) \(strategy)"
-        XCTAssertEqual(result.streamOutcome, "done", "\(label): the stream in flight")
-        if strategy == .control {
-          XCTAssertFalse(result.newConnection, "\(label): the control should reuse its connection")
-        } else {
-          XCTAssertTrue(result.newConnection, "\(label): C should be on a new connection")
+      for busy in [true, false] {
+        for strategy in Strategy.allCases {
+          let result = try await measure(
+            strategy, configuration, busy: busy, protocolName: protocolName,
+            url: try XCTUnwrap(URL(string: url)), http3: http3)
+          Self.results.append(result.row)
+          let label = "\(protocolName) \(configuration) \(busy ? "busy" : "idle") \(strategy)"
+          if busy {
+            XCTAssertEqual(result.streamOutcome, "done", "\(label): the stream in flight")
+          }
+          switch strategy {
+          case .control:
+            XCTAssertFalse(result.newConnection, "\(label): the control should reuse its connection")
+          case .newSession:
+            XCTAssertTrue(result.newConnection, "\(label): C should be on a new connection")
+          case .reset, .flush:
+            break
+          }
         }
       }
     }
   }
 
   private func measure(
-    _ strategy: Strategy, _ configuration: Configuration, protocolName: String, url: URL, http3: Bool
+    _ strategy: Strategy, _ configuration: Configuration, busy: Bool, protocolName: String, url: URL, http3: Bool
   ) async throws -> Result {
     let probe = Probe(ca: ca)
     let config = configuration.make()
@@ -125,8 +135,12 @@ final class ConnectionResetTests: XCTestCase {
     }
 
     let a = try await say(session, url, http3: http3, "a")
-    let stream = probe.openStream(session, url.appendingPathComponent(Self.converse), http3: http3)
-    try await waitUntil("B's greeting") { probe.received(stream).contains("hello") }
+    var stream: Int?
+    if busy {
+      let id = probe.openStream(session, url.appendingPathComponent(Self.converse), http3: http3)
+      try await waitUntil("B's greeting") { probe.received(id).contains("hello") }
+      stream = id
+    }
 
     let start = DispatchTime.now().uptimeNanoseconds
     switch strategy {
@@ -145,15 +159,18 @@ final class ConnectionResetTests: XCTestCase {
     let c = try await say(session, url, http3: http3, "c")
     let d = try await say(session, url, http3: http3, "d")
 
-    probe.write(stream, envelope(sentence("bye")))
-    probe.close(stream)
-    try await waitUntil("B ended", timeout: 5) { probe.outcome(stream) != nil }
-    var outcome = probe.outcome(stream) ?? "none"
-    if outcome == "done" && !probe.received(stream).contains("echo: bye") {
-      outcome = "done without the answer"
+    var outcome = "-"
+    if let stream {
+      probe.write(stream, envelope(sentence("bye")))
+      probe.close(stream)
+      try await waitUntil("B ended", timeout: 5) { probe.outcome(stream) != nil }
+      outcome = probe.outcome(stream) ?? "none"
+      if outcome == "done" && !probe.received(stream).contains("echo: bye") {
+        outcome = "done without the answer"
+      }
     }
     return Result(
-      strategy: strategy, configuration: configuration, protocolName: protocolName, a: a, c: c, d: d,
+      strategy: strategy, configuration: configuration, protocolName: protocolName, a: a, c: c, d: d, busy: busy,
       strategyMs: strategyMs, streamOutcome: outcome)
   }
 
