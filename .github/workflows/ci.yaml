@@ -88,12 +88,26 @@ jobs:
           go build -o connect-native-http-test-server .
           ./connect-native-http-test-server -addr :8443 -hosts localhost -certdir certs -admin-addr :8081 \
             > server.log 2>&1 &
+          up=0
           for _ in $(seq 100); do
-            if curl -sf -X POST http://localhost:8081/unfreeze >/dev/null; then exit 0; fi
+            if curl -sf -X POST http://localhost:8081/unfreeze >/dev/null; then up=1; break; fi
             sleep 0.1
           done
-          echo "test server did not come up" >&2
-          cat server.log >&2
+          if [[ $up -eq 0 ]]; then
+            echo "test server did not come up" >&2
+            cat server.log >&2
+            exit 1
+          fi
+          # A second server without HTTP/3, for tests that need calls to stay on HTTP/2. Started once the first has
+          # created the CA, which it then reuses.
+          ./connect-native-http-test-server -addr :8444 -no-h3 -hosts localhost -certdir certs -admin-addr "" \
+            > server-h2.log 2>&1 &
+          for _ in $(seq 100); do
+            if curl -s -o /dev/null --cacert certs/ca.pem https://localhost:8444/; then exit 0; fi
+            sleep 0.1
+          done
+          echo "HTTP/2 test server did not come up" >&2
+          cat server-h2.log >&2
           exit 1
       - name: Swift tests
         timeout-minutes: 5
@@ -101,6 +115,7 @@ jobs:
         env:
           CONNECT_NATIVE_HTTP_CORE_ONLY: "1"
           SERVER_URL: https://localhost:8443
+          SERVER_H2_URL: https://localhost:8444
           SERVER_CA: ${{ github.workspace }}/test_server/certs/ca.der
         run: swift test
       - name: Upload test server log
@@ -109,7 +124,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: swift-core-server-log
-          path: test_server/server.log
+          path: test_server/server*.log
 
   ios-integration:
     name: iOS integration tests (simulator)

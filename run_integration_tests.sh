@@ -23,16 +23,23 @@ SUITES="${SUITES:-dart native}"
 read -ra FLUTTER <<< "${FLUTTER:-fvm flutter}"
 PORT=8443
 ADMIN_PORT=8081
+# iOS only: a second server without HTTP/3, for the native tests that need calls to stay on HTTP/2.
+H2_PORT=8444
 # Short QUIC settings so the idle-timeout tests take seconds, not the server's 30 s default.
 MAX_IDLE_SECONDS=3
 KEEPALIVE=1s
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SERVER_PID=""
+H2_SERVER_PID=""
 
 # Waits for the server's graceful shutdown, so a run started right after this one can bind the same ports. The server
 # shares this script's output, so one left running would also keep the log's tee, and whatever waits on it, open.
 stop_server() {
+  if [[ -n "$H2_SERVER_PID" ]]; then
+    kill "$H2_SERVER_PID" 2>/dev/null && wait "$H2_SERVER_PID" 2>/dev/null || true
+    H2_SERVER_PID=""
+  fi
   if [[ -n "$SERVER_PID" ]]; then
     kill "$SERVER_PID" 2>/dev/null && wait "$SERVER_PID" 2>/dev/null || true
     SERVER_PID=""
@@ -124,6 +131,22 @@ fi
 
 case "$PLATFORM" in
   ios)
+    # Started once the first server has created the CA, which it then reuses.
+    "$ROOT/test_server/connect-native-http-test-server" -addr ":$H2_PORT" -no-h3 -hosts "$HOSTS" \
+      -certdir "$ROOT/test_server/certs" -admin-addr "" &
+    H2_SERVER_PID=$!
+    ready=0
+    for _ in $(seq 50); do
+      if curl -s -o /dev/null --cacert "$ROOT/test_server/certs/ca.pem" "https://localhost:$H2_PORT/"; then
+        ready=1
+        break
+      fi
+      sleep 0.1
+    done
+    if [[ $ready -eq 0 ]]; then
+      echo "HTTP/2 test server did not come up on port $H2_PORT within 5 s" >&2
+      exit 1
+    fi
     with_timeout 30 xcrun simctl keychain "$DEVICE" add-root-cert "$ROOT/test_server/certs/ca.pem"
     ;;
   android)
@@ -154,8 +177,9 @@ if [[ " $SUITES " == *" native "* ]]; then
       # session and result bundle. SIMCTL_CHILD_ variables reach the tests without the prefix. The build is a no-op
       # when CI has already run it.
       with_timeout 300 "$ROOT/ios/connect_native_http/build_core_tests.sh" "$ROOT/build/ios_core_tests"
-      # The tests take about a second.
+      # The tests take a few seconds.
       with_timeout 60 env SIMCTL_CHILD_SERVER_URL="$SERVER_URL" SIMCTL_CHILD_SERVER_CA="$ROOT/test_server/certs/ca.der" \
+        SIMCTL_CHILD_SERVER_H2_URL="https://localhost:$H2_PORT" \
         xcrun simctl spawn "$DEVICE" \
         "$(xcrun --sdk iphonesimulator --show-sdk-platform-path)/Developer/Library/Xcode/Agents/xctest" \
         "$ROOT/build/ios_core_tests/Build/Products/Debug-iphonesimulator/ConnectNativeHttpCoreTests.xctest"
