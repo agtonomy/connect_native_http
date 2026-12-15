@@ -132,6 +132,63 @@ final class URLSessionBridgeTests: XCTestCase {
     XCTAssertEqual(outcome(2)?["type"] as? String, "done", "\(String(describing: outcome(2)))")
   }
 
+  func testAnEngineThatReportsMetricsSendsThemForEachCall() async throws {
+    let engine = try await createEngine(reportMetrics: true)
+    for callId in [1, 2] {
+      try await open(engine, callId: callId, path: Self.say, contentType: "application/proto")
+      try await write(callId, sentence("hi"))
+      try await invoke("end", ["callId": callId])
+      try await waitUntil("call \(callId) reported its metrics") {
+        self.outcome(callId) != nil && self.event(callId, "metrics") != nil
+      }
+    }
+
+    let first = try XCTUnwrap(event(1, "metrics"))
+    XCTAssertTrue(["h3", "h2"].contains(first["protocol"] as? String ?? ""), "\(first)")
+    XCTAssertEqual(first["reusedConnection"] as? Bool, false, "\(first)")
+    XCTAssertGreaterThan(first["connectMs"] as? Double ?? -1, 0, "\(first)")
+    XCTAssertEqual(first["connected"] as? Bool, true, "\(first)")
+    XCTAssertGreaterThan(first["durationMs"] as? Double ?? -1, 0, "\(first)")
+    // The response headers carry the time to a connection, which for a new one covers its connect.
+    let firstSetup = try XCTUnwrap(event(1, "headers")?["setupMs"] as? Double)
+    XCTAssertGreaterThanOrEqual(firstSetup, first["connectMs"] as! Double)
+
+    // The second call goes over the first one's connection, so it has no connect of its own.
+    let second = try XCTUnwrap(event(2, "metrics"))
+    XCTAssertEqual(second["reusedConnection"] as? Bool, true, "\(second)")
+    XCTAssertTrue(second["connectMs"] is NSNull, "\(second)")
+    XCTAssertEqual(second["connected"] as? Bool, true, "\(second)")
+    XCTAssertGreaterThanOrEqual(event(2, "headers")?["setupMs"] as? Double ?? -1, 0)
+  }
+
+  func testAFailedCallStillReportsItsMetrics() async throws {
+    let engine = try await createEngine(reportMetrics: true)
+    // Nothing listens on the discard port, so the connect fails.
+    let unreachable = try XCTUnwrap(URLComponents(string: serverURL)).with(port: 9)
+    try await invoke("open", [
+      "engineId": engine, "callId": 1, "url": unreachable + Self.say, "method": "POST",
+      "headers": [["content-type", "application/proto"]], "hasBody": false,
+    ])
+    try await waitUntil("the call failed and reported its metrics") {
+      self.outcome(1) != nil && self.event(1, "metrics") != nil
+    }
+    XCTAssertEqual(outcome(1)?["type"] as? String, "failed")
+    let metrics = try XCTUnwrap(event(1, "metrics"))
+    XCTAssertTrue(metrics["connectMs"] is NSNull, "\(metrics)")
+    XCTAssertEqual(metrics["connected"] as? Bool, false, "\(metrics)")
+    XCTAssertGreaterThan(metrics["durationMs"] as? Double ?? -1, 0, "\(metrics)")
+  }
+
+  func testAnEngineThatDoesNotReportMetricsSendsNone() async throws {
+    let engine = try await createEngine()
+    try await open(engine, callId: 1, path: Self.say, contentType: "application/proto")
+    try await write(1, sentence("hi"))
+    try await invoke("end", ["callId": 1])
+    try await waitUntil("the call ended") { self.outcome(1) != nil }
+    try await Task.sleep(nanoseconds: 200_000_000)
+    XCTAssertNil(event(1, "metrics"))
+  }
+
   func testRequestTimeoutIntervalAvoidsTheValueURLSessionIgnores() {
     XCTAssertNil(URLSessionBridge.requestTimeoutInterval(readIdleTimeoutMs: nil))
     XCTAssertEqual(URLSessionBridge.requestTimeoutInterval(readIdleTimeoutMs: 1500), 1.5)
@@ -196,10 +253,10 @@ final class URLSessionBridgeTests: XCTestCase {
     }
   }
 
-  private func createEngine() async throws -> Int {
+  private func createEngine(reportMetrics: Bool = false) async throws -> Int {
     let url = try XCTUnwrap(URL(string: serverURL))
     let origin: [Any] = [url.host!, url.port ?? 443]
-    return try await invoke("createEngine", ["http3Origins": [origin]]) as! Int
+    return try await invoke("createEngine", ["http3Origins": [origin], "reportMetrics": reportMetrics]) as! Int
   }
 
   private func open(
