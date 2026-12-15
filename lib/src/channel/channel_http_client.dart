@@ -12,9 +12,10 @@ import '../native_http_exception.dart';
 import 'connect_end_stream.dart';
 
 /// A platform plugin that speaks this file's channel protocol: `createEngine`, `shutdownEngine`, `open`, `write`,
-/// `end` and `cancel` method calls, and `headers`, `data`, `trailers`, `responseComplete`, `done`, `failed` and
-/// `canceled` events. A plugin that [supportsDatagrams] also takes `openDatagrams` and `sendDatagram` calls, and sends
-/// `datagram` events.
+/// `end` and `cancel` method calls, and `headers`, `data`, `trailers`, `responseComplete`, `done`, `failed`,
+/// `canceled` and `metrics` events. A `metrics` event comes only from a plugin that [reportsMetrics], on an engine
+/// created with `reportMetrics`, and may arrive before or after the call's outcome. A plugin that [supportsDatagrams]
+/// also takes `openDatagrams` and `sendDatagram` calls, and sends `datagram` events.
 final class PlatformBridge {
   const PlatformBridge({
     required this.name,
@@ -23,6 +24,7 @@ final class PlatformBridge {
     required this.failure,
     this.responseHeaders = plainHeaders,
     this.endsStreamsItself = true,
+    this.reportsMetrics = true,
     this.supportsDatagrams = false,
   });
 
@@ -41,6 +43,10 @@ final class PlatformBridge {
   /// still open. When it does not, the client watches Connect streaming responses for their end-stream message and
   /// cancels the call itself once that arrives (see [ConnectEndStreamDetector]).
   final bool endsStreamsItself;
+
+  /// Whether the plugin sends `metrics` events, which [NativeHttpConfig.onMetrics] gets. Calls on a plugin that
+  /// doesn't wait for none.
+  final bool reportsMetrics;
 
   /// Whether the plugin opens datagram sessions ([NativeHttpClient.openDatagramSession]).
   final bool supportsDatagrams;
@@ -153,15 +159,32 @@ final class _Dispatcher {
   final calls = <int, _Call>{};
   final _onResponse = <int, void Function(NativeHttpResponseInfo)?>{};
 
+  /// Calls whose `metrics` event is still to come, oldest first. Kept apart from [calls] because the event may follow
+  /// the call's outcome, and bounded because it may never come.
+  final _onMetrics = <int, (Uri, void Function(NativeHttpCallMetrics))>{};
+
+  /// How many calls [_onMetrics] holds before it forgets the oldest.
+  static const maxPendingMetrics = 1024;
+
   /// Starts at a random id rather than 1. A hot restart starts Dart afresh while the plugin's calls live on, and
   /// would otherwise hand a new call the id of an old one, whose events it would then receive. Under 2^30, so ids stay
   /// within the 32 bits the plugins read them as.
   int _nextCallId = 1 + math.Random().nextInt(1 << 30);
 
-  int register(_Call call, void Function(NativeHttpResponseInfo)? onResponse) {
+  int register(
+    _Call call,
+    void Function(NativeHttpResponseInfo)? onResponse,
+    void Function(NativeHttpCallMetrics)? onMetrics,
+  ) {
     final id = _nextCallId++;
     calls[id] = call;
     _onResponse[id] = onResponse;
+    if (onMetrics != null) {
+      _onMetrics[id] = (call.url, onMetrics);
+      if (_onMetrics.length > maxPendingMetrics) {
+        _onMetrics.remove(_onMetrics.keys.first);
+      }
+    }
     return id;
   }
 
@@ -178,10 +201,7 @@ final class _Dispatcher {
   /// received anything.
   Future<void> cancel(int id, {bool evictConnection = false}) async {
     try {
-      await bridge.methods.invokeMethod<void>('cancel', {
-        'callId': id,
-        if (evictConnection) 'evictConnection': true,
-      });
+      await bridge.methods.invokeMethod<void>('cancel', {'callId': id, if (evictConnection) 'evictConnection': true});
     } catch (error, stack) {
       final call = remove(id);
       call?.fail(call.abortError ?? ConnectException(Code.canceled, '${bridge.name}: cancel failed: $error'));
@@ -199,18 +219,37 @@ final class _Dispatcher {
       reportError(error, stack, 'while reading a ${bridge.name} event (${event.runtimeType})');
       return;
     }
+    if ((event as Map)['type'] == 'metrics') {
+      _onMetricsEvent(id, event.cast<String, Object?>());
+      return;
+    }
     if (call == null) {
       return;
     }
     try {
-      _onCallEvent(id, call, (event as Map).cast<String, Object?>());
+      _onCallEvent(id, call, event.cast<String, Object?>());
     } catch (error, stack) {
       // A malformed event: the call can't go on, but nothing else is affected.
       remove(id);
       call.fail(ConnectException(Code.internal, '${bridge.name}: bad event: $error', cause: error));
       unawaited(cancel(id));
       // The event's type only: its body bytes and headers can be large, and private.
-      reportError(error, stack, "while handling a ${bridge.name} '${(event as Map)['type']}' event for call $id");
+      reportError(error, stack, "while handling a ${bridge.name} '${event['type']}' event for call $id");
+    }
+  }
+
+  /// Hands a `metrics` event to the call's [NativeHttpConfig.onMetrics], whether or not the call has ended.
+  void _onMetricsEvent(int id, Map<String, Object?> e) {
+    final pending = _onMetrics.remove(id);
+    if (pending == null) {
+      return;
+    }
+    final (url, onMetrics) = pending;
+    // A malformed event or the caller's own callback: either is reported, and neither affects any call.
+    try {
+      onMetrics(NativeHttpCallMetrics.fromEvent(url, e));
+    } catch (error, stack) {
+      reportError(error, stack, 'in NativeHttpConfig.onMetrics for a ${bridge.name} call');
     }
   }
 
@@ -231,7 +270,7 @@ final class _Dispatcher {
         if (onResponse != null) {
           // The caller's own callback: its failure is reported, and doesn't fail the call or leave it hanging.
           try {
-            onResponse(NativeHttpResponseInfo(url: call.url, protocol: e['protocol'] as String?));
+            onResponse(NativeHttpResponseInfo.fromEvent(call.url, e));
           } catch (error, stack) {
             reportError(error, stack, 'in NativeHttpConfig.onResponse');
           }
@@ -311,7 +350,10 @@ base class ChannelHttpClient implements NativeHttpClient {
       throw ArgumentError.value(step, 'deadlineStep', 'must not be negative');
     }
     _Dispatcher.of(bridge);
-    return (await bridge.methods.invokeMethod<int>('createEngine', arguments))!;
+    return (await bridge.methods.invokeMethod<int>('createEngine', {
+      ...arguments,
+      'reportMetrics': config.onMetrics != null,
+    }))!;
   }
 
   final PlatformBridge _bridge;
@@ -348,7 +390,7 @@ base class ChannelHttpClient implements NativeHttpClient {
         headers.add([name, value]);
       }
     }
-    final id = dispatcher.register(call, _config.onResponse);
+    final id = dispatcher.register(call, _config.onResponse, _bridge.reportsMetrics ? _config.onMetrics : null);
     call.body.onCancel = () {
       if (!call.finished) {
         unawaited(dispatcher.cancel(id));
@@ -425,7 +467,8 @@ base class ChannelHttpClient implements NativeHttpClient {
     }
     final dispatcher = _Dispatcher.of(_bridge);
     final call = _Call(url, datagramSession: true);
-    final id = dispatcher.register(call, _config.onResponse);
+    // Datagram sessions report no metrics.
+    final id = dispatcher.register(call, _config.onResponse, null);
     try {
       await _bridge.methods.invokeMethod<void>('openDatagrams', {
         'engineId': _engineId,

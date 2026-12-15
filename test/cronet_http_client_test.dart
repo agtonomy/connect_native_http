@@ -43,11 +43,12 @@ class FakePlugin {
     );
   }
 
-  Future<void> headers(int callId, {String protocol = 'quic/1+spdy/3'}) => emit({
+  Future<void> headers(int callId, {String protocol = 'quic/1+spdy/3', Object? setupMs}) => emit({
     'callId': callId,
     'type': 'headers',
     'status': 200,
     'protocol': protocol,
+    'setupMs': setupMs,
     'headers': [
       ['content-type', 'application/connect+proto'],
     ],
@@ -172,6 +173,15 @@ void main() {
     await responseFuture;
     expect(responses.single.protocol, 'h2');
     expect(responses.single.url, Uri.parse('https://example.test/svc/Method'));
+    expect(responses.single.setup, isNull);
+  });
+
+  test('reports how long each call took to get its connection, with its response', () async {
+    final responseFuture = client.httpClient(request(null));
+    await settle();
+    await plugin.headers(plugin.lastCallId, setupMs: 182.25);
+    await responseFuture;
+    expect(responses.single.setup, const Duration(microseconds: 182250));
   });
 
   test('trailers are filled in before the body completes', () async {
@@ -466,6 +476,116 @@ void main() {
     });
   });
 
+  group('metrics', () {
+    final reported = <NativeHttpCallMetrics>[];
+    late CronetHttpClient measured;
+
+    setUp(() async {
+      reported.clear();
+      measured = await CronetHttpClient.create(NativeHttpConfig(onMetrics: reported.add));
+    });
+
+    Map<String, Object?> metricsEvent(int callId) => {
+      'callId': callId,
+      'type': 'metrics',
+      'protocol': 'quic/1+spdy/3',
+      'reusedConnection': false,
+      'connected': true,
+      'durationMs': 240.5,
+      'dnsMs': 12.5,
+      'connectMs': 180,
+      'tlsMs': null,
+    };
+
+    test('the engine reports them only when onMetrics is set', () {
+      final engines = plugin.callsTo('createEngine');
+      expect(engines.first.arguments['reportMetrics'], isFalse);
+      expect(engines.last.arguments['reportMetrics'], isTrue);
+    });
+
+    test("a call's metrics reach onMetrics after its outcome", () async {
+      final response = measured.httpClient(request(null));
+      await settle();
+      final id = plugin.lastCallId;
+      await plugin.headers(id);
+      await response;
+      await plugin.emit({'callId': id, 'type': 'done'});
+      await plugin.emit(metricsEvent(id));
+
+      final metrics = reported.single;
+      expect(metrics.url, Uri.parse('https://example.test/svc/Method'));
+      expect(metrics.protocol, 'h3');
+      expect(metrics.reusedConnection, isFalse);
+      expect(metrics.dns, const Duration(microseconds: 12500));
+      expect(metrics.connect, const Duration(milliseconds: 180));
+      expect(metrics.tls, isNull);
+      expect(metrics.connected, isTrue);
+      expect(metrics.duration, const Duration(microseconds: 240500));
+    });
+
+    test("a call's metrics reach onMetrics before its outcome, and the call carries on", () async {
+      final response = measured.httpClient(request(null));
+      await settle();
+      final id = plugin.lastCallId;
+      await plugin.emit(metricsEvent(id));
+      await plugin.headers(id);
+      expect((await response).status, 200);
+      expect(reported, hasLength(1));
+    });
+
+    test('a failed call still gets its metrics', () async {
+      final response = measured.httpClient(request(null));
+      await settle();
+      final id = plugin.lastCallId;
+      await plugin.failed(id, streamReady: false);
+      await expectLater(response, throwsA(isA<ConnectException>()));
+      await plugin.emit({
+        'callId': id,
+        'type': 'metrics',
+        'protocol': null,
+        'reusedConnection': false,
+        'connected': false,
+        'durationMs': 5000,
+      });
+      expect(reported.single.protocol, isNull);
+      expect(reported.single.connect, isNull);
+      expect(reported.single.connected, isFalse);
+      expect(reported.single.duration, const Duration(seconds: 5));
+    });
+
+    test('a second report for the same call, or one for an unknown call, is ignored', () async {
+      final response = measured.httpClient(request(null));
+      await settle();
+      final id = plugin.lastCallId;
+      await plugin.emit(metricsEvent(id));
+      await plugin.emit(metricsEvent(id));
+      await plugin.emit(metricsEvent(id + 1000));
+      expect(reported, hasLength(1));
+      await plugin.headers(id);
+      await response;
+    });
+
+    test('a client without onMetrics ignores the events', () async {
+      final response = client.httpClient(request(null));
+      await settle();
+      await plugin.emit(metricsEvent(plugin.lastCallId));
+      await plugin.headers(plugin.lastCallId);
+      await response;
+      expect(reported, isEmpty);
+    });
+  });
+
+  test('normalizeProtocol', () {
+    expect(normalizeProtocol('h3'), 'h3');
+    expect(normalizeProtocol('h3-29'), 'h3');
+    expect(normalizeProtocol('quic/1+spdy/3'), 'h3');
+    expect(normalizeProtocol('h2'), 'h2');
+    expect(normalizeProtocol('HTTP/1.1'), 'http/1.1');
+    expect(normalizeProtocol('unknown'), isNull);
+    expect(normalizeProtocol(''), isNull);
+    expect(normalizeProtocol(null), isNull);
+  });
+
   test('close shuts the engine down', () async {
     await client.close();
     expect(plugin.callsTo('shutdownEngine').single.arguments['engineId'], 7);
@@ -498,6 +618,29 @@ void main() {
       final response = await responseFuture.timeout(const Duration(seconds: 1));
       expect(response.status, 200);
       expect(reported.single.exception, isA<StateError>());
+    });
+
+    test('an onMetrics callback that throws is reported, and other calls carry on', () async {
+      final throwing = await CronetHttpClient.create(NativeHttpConfig(onMetrics: (_) => throw StateError('oops')));
+      final response = throwing.httpClient(request(null));
+      await settle();
+      final id = plugin.lastCallId;
+      await plugin.headers(id);
+      await response;
+      await plugin.emit({'callId': id, 'type': 'metrics'});
+      expect(reported.single.exception, isA<StateError>());
+      await expectSayWorks();
+    });
+
+    test('a malformed metrics event is reported, and the call carries on', () async {
+      final measured = await CronetHttpClient.create(NativeHttpConfig(onMetrics: (_) {}));
+      final response = measured.httpClient(request(null));
+      await settle();
+      final id = plugin.lastCallId;
+      await plugin.emit({'callId': id, 'type': 'metrics', 'reusedConnection': 'yes'});
+      expect(reported, hasLength(1));
+      await plugin.headers(id);
+      expect((await response).status, 200);
     });
 
     test('a plugin that refuses to open the call fails it as never sent', () async {

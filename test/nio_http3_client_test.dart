@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:connect_native_http/connect_native_http.dart';
 import 'package:connect_native_http/src/cronet/cronet_http_client.dart';
 import 'package:connect_native_http/src/nio_http3/nio_http3_client.dart';
@@ -162,6 +164,24 @@ void main() {
     final session = await open();
     plugin.refusing.add('sendDatagram');
     await expectLater(session.send(Uint8List(70000)), throwsA(isA<NativeHttpException>()));
+  });
+
+  test('forwards no metrics, for calls or datagram sessions', () async {
+    final metrics = <NativeHttpCallMetrics>[];
+    final reporting = await NioHttp3Client.create(NativeHttpConfig(enableDatagrams: true, onMetrics: metrics.add));
+    unawaited(reporting.openDatagramSession(url, protocol: 'datagram-echo').then((_) {}, onError: (_) {}));
+    unawaited(
+      reporting
+          .httpClient(HttpRequest('https://example.test/svc/Method', 'POST', Headers(), null, null))
+          .then((_) {}, onError: (_) {}),
+    );
+    await settle();
+    final ids = [plugin.lastSessionId, plugin.callsTo('open').single.arguments['callId'] as int];
+    for (final id in ids) {
+      await plugin.emit({'callId': id, 'type': 'metrics', 'protocol': 'h3', 'connected': true, 'durationMs': 5});
+    }
+    await settle();
+    expect(metrics, isEmpty);
   });
 
   test('Cronet has no datagram sessions', () async {

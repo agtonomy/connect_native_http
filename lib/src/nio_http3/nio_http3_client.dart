@@ -14,6 +14,7 @@ const nioHttp3Bridge = PlatformBridge(
   methods: nioHttp3MethodChannel,
   events: nioHttp3EventChannel,
   failure: _nioHttp3Failure,
+  reportsMetrics: false,
   supportsDatagrams: true,
 );
 

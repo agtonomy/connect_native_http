@@ -178,6 +178,55 @@ class CronetBridgeTest {
         assertSayWorks(engine, 1)
     }
 
+    @Test
+    fun anEngineThatReportsMetricsSendsThemForEachCall() {
+        val engine = createEngine(reportMetrics = true)
+        for (callId in listOf(1, 2)) {
+            assertSayWorks(engine, callId)
+            await(callId, "metrics")
+        }
+
+        val first = await(1, "metrics")
+        assertEquals("h2", first["protocol"])
+        assertEquals(false, first["reusedConnection"])
+        assertTrue("$first", (first["connectMs"] as Double) >= 0)
+        assertTrue("$first", (first["tlsMs"] as Double) >= 0)
+        assertEquals(true, first["connected"])
+        assertTrue("$first", (first["durationMs"] as Double) >= 0)
+        // The response headers carry the time to a ready stream, which for a new connection covers its connect.
+        // Cronet's connect times are whole milliseconds, so they may round up past it by one.
+        val firstSetup = await(1, "headers")["setupMs"] as Double
+        assertTrue("$firstSetup < ${first["connectMs"]}", firstSetup + 1 >= first["connectMs"] as Double)
+
+        // The second call goes over the first one's connection, so it has no connect of its own.
+        val second = await(2, "metrics")
+        assertEquals(true, second["reusedConnection"])
+        assertEquals(null, second["connectMs"])
+        assertEquals(true, second["connected"])
+        assertTrue((await(2, "headers")["setupMs"] as Double) >= 0)
+    }
+
+    @Test
+    fun aFailedCallStillReportsItsMetrics() {
+        val engine = createEngine(reportMetrics = true)
+        // Nothing listens on the discard port, so the connect fails.
+        val unreachable = serverUrl.replace(Regex(":\\d+$"), ":9")
+        invoke("open", openArguments(engine, 1, SAY, "application/proto") + ("url" to unreachable + SAY))
+        assertEquals("failed", awaitOutcome(1)["type"])
+        val metrics = await(1, "metrics")
+        assertEquals(null, metrics["connectMs"])
+        assertEquals(false, metrics["connected"])
+    }
+
+    @Test
+    fun anEngineThatDoesNotReportMetricsSendsNone() {
+        val engine = createEngine()
+        assertSayWorks(engine, 1)
+        Thread.sleep(500)
+        incoming.drainTo(events)
+        assertTrue("$events", events.none { it["type"] == "metrics" })
+    }
+
     private fun assertSayWorks(engine: Int, callId: Int) {
         open(engine, callId, SAY, "application/proto")
         invoke("write", mapOf("callId" to callId, "data" to sentence("again")))
@@ -198,7 +247,8 @@ class CronetBridgeTest {
             else -> throw AssertionError("$method: $reply")
         }
 
-    private fun createEngine(): Int = invoke("createEngine", mapOf("quicHints" to emptyList<Any>())) as Int
+    private fun createEngine(reportMetrics: Boolean = false): Int =
+        invoke("createEngine", mapOf("quicHints" to emptyList<Any>(), "reportMetrics" to reportMetrics)) as Int
 
     private fun open(
         engine: Int,

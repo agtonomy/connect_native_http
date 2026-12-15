@@ -50,11 +50,46 @@ No exception in the package should crash the app or leave a call hanging. Failur
 - **A method call the plugin can't parse** gets an error reply instead of a force-unwrap (iOS) or an uncaught
   exception (Android). Uncaught exceptions on the Android bridge's thread would otherwise kill the process.
 - **A malformed event** fails its own call with `internal`.
-- **An exception from `onResponse`** goes to `FlutterError.onError`, like other errors that have no caller. The call
-  carries on.
+- **An exception from `onResponse` or `onMetrics`** goes to `FlutterError.onError`, like other errors that have no
+  caller. The call carries on.
 
 `NativeHttpClient.create` throws a `PlatformException` if the platform can't create a client, for example when Cronet's
 native library fails to load, or when `enableDatagrams` is set before iOS 27 (code `unsupported`).
+
+### Connection metrics
+
+Two reports say how each call got its connection.
+
+**With the response headers,** `NativeHttpResponseInfo.setup` gives the time from the call's start until its
+connection carried the request. It is near zero on a connection already open, and covers DNS and the TCP and TLS or
+QUIC handshakes on a new one. It arrives early, so a long stream is measured when it opens, not when it ends. Cronet
+measures to `onStreamReady`; URLSession has no such callback, and asks for the request body before it connects, so it
+measures to when the first request body bytes go out. A call that holds back its first message therefore reads as slow
+to set up on iOS. A call that fails before its response gets no `setup`.
+
+**After the call ends,** failed calls included, `onMetrics` gets the rest:
+
+```dart
+NativeHttpConfig(
+  onResponse: (info) => log('${info.url}: connection in ${info.setup}'),
+  onMetrics: (m) => log('${m.url} over ${m.protocol}, connected: ${m.connected}, connect: ${m.connect}'),
+);
+```
+
+- **`protocol`:** `h3`, `h2` or `http/1.1`, with Cronet's `quic/1+spdy/3` reported as `h3`. Unlike
+  `NativeHttpResponseInfo.protocol`, it is filled in on iOS too, and for a call that got a connection but no response.
+- **`reusedConnection`:** whether the call went over a connection already open.
+- **`connected`:** whether the call got a connection at all. `false` when its host refused or never answered, or the
+  call failed or was canceled while connecting.
+- **`duration`:** the whole call. Neither platform reports a connect that started and didn't finish, so a call with
+  `connected: false` and a long `duration` is how a connect that hung shows up, next to one refused at once.
+- **`connect`:** the time to set up a new connection: TCP and TLS over HTTP/2, the QUIC handshake over HTTP/3. `null`
+  on a reused connection and for a connect that did not finish.
+- **`dns` and `tls`:** the DNS lookup and the TLS part of `connect`, when the platform reports them.
+
+The platforms collect these only when `onMetrics` is set: URLSession from `URLSessionTaskMetrics`, Cronet from
+`RequestFinishedInfo`. A report can go missing, for example for a call still running when its client is closed, so
+count calls some other way.
 
 ### Read-idle timeout
 
@@ -134,6 +169,7 @@ URLSession:
   QUIC handshake, after which its calls fail as `notSent` (-1004). QUIC ignores the ICMP error a closed UDP port
   answers with, so without it a server that isn't there would hold calls until their deadlines.
 - **Negotiated protocol.** `NativeHttpResponseInfo.protocol` is `h3`.
+- **No connection metrics.** `onMetrics` is never called, and `NativeHttpResponseInfo.setup` is `null`.
 - **Ending bidi calls.** The bridge ends a call on the response's end, so the Connect end-stream detector isn't needed.
   A server that has its answer typically also stops reading the request (`STOP_SENDING`); swift-nio-http3 sets
   swift-nio-quic's `halfCloseOnStopSending` on every request stream
@@ -250,7 +286,7 @@ found or verified with the tests in this package.
 | Stack | URLSession, through the Swift plugin in `ios/` (Swift Package Manager only); swift-nio-http3 with `enableDatagrams` (see "HTTP datagrams") | Cronet `BidirectionalStream`, through the Kotlin plugin in `android/` |
 | HTTP/3 | From the first request for `http3Origins`; otherwise learned from `Alt-Svc` | Same |
 | Certificates | System trust store | System trust store; QUIC only with certificates that chain to a public root |
-| Negotiated protocol | Not exposed (`NativeHttpResponseInfo.protocol` is `null`) | `h2` or `quic/1+spdy/3` (HTTP/3) |
+| Negotiated protocol | `NativeHttpCallMetrics.protocol`, after the call; `NativeHttpResponseInfo.protocol` is `null` | `h2` or `quic/1+spdy/3` (HTTP/3) in both |
 | QUIC idle timeout | No setting; the server's advertised value applies | `NativeHttpConfig.quicIdleTimeout`, in whole seconds |
 | Read-idle timeout | `NativeHttpConfig.readIdleTimeout`, through `URLRequest.timeoutInterval`. Without one, a task that receives nothing for a day fails | `NativeHttpConfig.readIdleTimeout`, through a timer in the bridge. None without one |
 | HTTP/1.1 and `http://` | Left to URLSession; not tested | Not carried: Cronet's `BidirectionalStream` fails a call unless HTTP/2 or HTTP/3 is negotiated (`net::ERR_FAILED`), and takes only `https://` URLs (`net::ERR_DISALLOWED_URL_SCHEME`) |
