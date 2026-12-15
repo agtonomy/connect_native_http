@@ -36,12 +36,15 @@ public final class URLSessionBridge {
     // Replaced after a call times out, so new calls dial a fresh connection; see `evictConnection`.
     var urlSession: URLSession
     let http3Origins: Set<String>
+    // Whether each call's task reports its metrics; see `didCollect`.
+    let reportMetrics: Bool
     // When `urlSession` last received anything from each origin ("host:port"), in uptime nanoseconds.
     var lastReceived: [String: UInt64] = [:]
 
-    init(urlSession: URLSession, http3Origins: Set<String>) {
+    init(urlSession: URLSession, http3Origins: Set<String>, reportMetrics: Bool) {
       self.urlSession = urlSession
       self.http3Origins = http3Origins
+      self.reportMetrics = reportMetrics
     }
   }
 
@@ -51,8 +54,13 @@ public final class URLSessionBridge {
     // The URLSession the call's task runs in.
     var urlSession: URLSession?
     var origin = ""
+    // When the call started, in uptime nanoseconds.
+    let started = URLSessionBridge.now()
     // When the call last received anything, or started, in uptime nanoseconds.
     var lastReceived = URLSessionBridge.now()
+    // When the call's connection first carried its request: the first request body bytes it sent. URLSession asks for
+    // the body stream before it connects, so that can't serve.
+    var ready: UInt64?
     var task: URLSessionTask!
     var input: InputStream?
     var output: OutputStream?
@@ -98,10 +106,12 @@ public final class URLSessionBridge {
         guard origin.count == 2 else { throw BadArgument(name: "http3Origins") }
         return "\(origin[0])".lowercased() + ":\(origin[1])"
       }
+      let reportMetrics = args["reportMetrics"] as? Bool ?? false
       queue.async {
         let id = self.nextSessionId
         self.nextSessionId += 1
-        self.sessions[id] = Session(urlSession: self.makeURLSession(), http3Origins: Set(origins))
+        self.sessions[id] = Session(
+          urlSession: self.makeURLSession(), http3Origins: Set(origins), reportMetrics: reportMetrics)
         reply(.success(id))
       }
     case "shutdownEngine":
@@ -237,6 +247,10 @@ public final class URLSessionBridge {
     } else {
       c.task = session.urlSession.dataTask(with: request)
     }
+    if session.reportMetrics {
+      // The task's metrics may be collected after it completes and leaves `callsByTask`, so the task carries its call.
+      c.task.taskDescription = String(callId)
+    }
     calls[callId] = c
     callsByTask[c.task] = c
     c.task.resume()
@@ -282,12 +296,22 @@ public final class URLSessionBridge {
     }
   }
 
+  fileprivate func didSendBody(for task: URLSessionTask) {
+    guard let c = callsByTask[task], c.ready == nil else { return }
+    c.ready = Self.now()
+  }
+
   fileprivate func didReceive(_ response: URLResponse, for task: URLSessionTask) {
     guard let c = callsByTask[task] else { return }
     received(c)
     guard let http = response as? HTTPURLResponse else { return }
     let headers = http.allHeaderFields.map { [String(describing: $0.key), String(describing: $0.value)] }
-    emit(["callId": c.callId, "type": "headers", "status": http.statusCode, "protocol": NSNull(), "headers": headers])
+    // A call whose body URLSession had not started sending yet, such as one with no body, was ready by its response.
+    let setupNanos = (c.ready ?? Self.now()) - c.started
+    emit([
+      "callId": c.callId, "type": "headers", "status": http.statusCode, "protocol": NSNull(), "headers": headers,
+      "setupMs": Double(setupNanos) / 1_000_000,
+    ])
   }
 
   fileprivate func didReceive(_ data: Data, for task: URLSessionTask) {
@@ -319,6 +343,41 @@ public final class URLSessionBridge {
       evictConnection(of: c)
     }
     emit(failure(c.callId, domain: error.domain, code: error.code, message: error.localizedDescription))
+  }
+
+  // Reports how the call's connection was set up, from the last transaction that went to the network: a redirect the
+  // bridge refused, or an earlier attempt, comes before it. Only tasks of an engine that reports metrics carry a call
+  // id; see `open`.
+  fileprivate func didCollect(_ metrics: URLSessionTaskMetrics, for task: URLSessionTask) {
+    guard let callId = task.taskDescription.flatMap({ Int($0) }) else { return }
+    emit(Self.metricsEvent(callId: callId, metrics))
+  }
+
+  static func metricsEvent(callId: Int, _ metrics: URLSessionTaskMetrics) -> [String: Any] {
+    let transaction =
+      metrics.transactionMetrics.last { $0.resourceFetchType == .networkLoad } ?? metrics.transactionMetrics.last
+    // A connect that fails or hangs leaves no connect dates, not even a start, so only a connection the call used
+    // shows: a reused one, a connect that finished, or a request that went out.
+    let connected = transaction.map {
+      $0.isReusedConnection || $0.connectEndDate != nil || $0.requestStartDate != nil || $0.response != nil
+    }
+    return [
+      "callId": callId,
+      "type": "metrics",
+      "protocol": transaction?.networkProtocolName ?? NSNull(),
+      "reusedConnection": transaction.map { $0.isReusedConnection as Any } ?? NSNull(),
+      "connected": connected.map { $0 as Any } ?? NSNull(),
+      "durationMs": metrics.taskInterval.duration * 1000,
+      "dnsMs": milliseconds(transaction?.domainLookupStartDate, transaction?.domainLookupEndDate),
+      "connectMs": milliseconds(transaction?.connectStartDate, transaction?.connectEndDate),
+      "tlsMs": milliseconds(transaction?.secureConnectionStartDate, transaction?.secureConnectionEndDate),
+    ]
+  }
+
+  // The milliseconds from `start` to `end`, or null unless both happened.
+  private static func milliseconds(_ start: Date?, _ end: Date?) -> Any {
+    guard let start, let end else { return NSNull() }
+    return max(0, end.timeIntervalSince(start) * 1000)
   }
 
   // A call that ran out of time (its read-idle timeout, or its deadline) may be stuck on a dead connection.
@@ -393,6 +452,17 @@ private class Delegate: NSObject, URLSessionDataDelegate {
 
   func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
     bridge?.didComplete(task, error: error)
+  }
+
+  func urlSession(
+    _ session: URLSession, task: URLSessionTask, didSendBodyData bytesSent: Int64, totalBytesSent: Int64,
+    totalBytesExpectedToSend: Int64
+  ) {
+    bridge?.didSendBody(for: task)
+  }
+
+  func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
+    bridge?.didCollect(metrics, for: task)
   }
 }
 

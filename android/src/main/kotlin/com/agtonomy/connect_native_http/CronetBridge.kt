@@ -9,6 +9,7 @@ import org.chromium.net.CronetEngine
 import org.chromium.net.CronetException
 import org.chromium.net.NetworkException
 import org.chromium.net.QuicOptions
+import org.chromium.net.RequestFinishedInfo
 import org.chromium.net.UrlResponseInfo
 import java.net.URI
 import java.net.URISyntaxException
@@ -17,6 +18,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.ScheduledFuture
+import java.util.Date
 import java.util.concurrent.TimeUnit
 
 // Bridges Cronet BidirectionalStream to lib/src/cronet/cronet_http_client.dart, one stream per call. Dart sends
@@ -41,7 +43,29 @@ class CronetBridge(
     private var nextEngineId = 1
     private var closed = false
 
-    private class EngineOptions(val quicHints: List<Pair<String, Int>>, val quicIdleTimeoutSeconds: Int?)
+    private class EngineOptions(
+        val quicHints: List<Pair<String, Int>>,
+        val quicIdleTimeoutSeconds: Int?,
+        // Whether each call's metrics are reported; see metricsListener.
+        val reportMetrics: Boolean,
+    )
+
+    // Marks a stream with its call, for metricsListener: Cronet reports a stream's metrics after its final callback,
+    // once the call has left [calls].
+    private data class CallTag(val callId: Int)
+
+    // Reports how each call's connection was set up, on the bridge's thread. Cronet posts it there itself, and logs
+    // rather than throws if the thread has stopped.
+    private val metricsListener = object : RequestFinishedInfo.Listener(executor) {
+        override fun onRequestFinished(info: RequestFinishedInfo) {
+            try {
+                val tag = info.annotations.firstNotNullOfOrNull { it as? CallTag } ?: return
+                emit(metricsEvent(tag.callId, info))
+            } catch (e: Throwable) {
+                Log.e(TAG, "could not report a call's metrics", e)
+            }
+        }
+    }
 
     // One CronetEngine and the calls on it. An engine whose call ran out of time on a quiet connection (see evict) is
     // retired: new calls go to a fresh one, with its own connections, and the retired one shuts down once its last call
@@ -70,6 +94,10 @@ class CronetBridge(
         val writable: Boolean,
     ) {
         lateinit var stream: BidirectionalStream
+
+        // When the call started, and when its stream became ready (connected, with the request headers sent).
+        val started = System.nanoTime()
+        var readyAt: Long? = null
 
         // When the call last received anything from the server, or started, for its read-idle timeout.
         var lastReceived = System.nanoTime()
@@ -148,6 +176,7 @@ class CronetBridge(
                 val options = EngineOptions(
                     (args["quicHints"] as List<List<Any>>?).orEmpty().map { it[0] as String to it[1] as Int },
                     args["quicIdleTimeoutSeconds"] as Int?,
+                    args["reportMetrics"] as Boolean? ?: false,
                 )
                 executor.execute {
                     try {
@@ -222,7 +251,11 @@ class CronetBridge(
                 QuicOptions.builder().setIdleConnectionTimeoutSeconds(options.quicIdleTimeoutSeconds.toLong()),
             )
         }
-        return builder.build()
+        val cronet = builder.build()
+        if (options.reportMetrics) {
+            cronet.addRequestFinishedListener(metricsListener)
+        }
+        return cronet
     }
 
     private fun open(
@@ -251,6 +284,9 @@ class CronetBridge(
         val builder = pool.cronet.newBidirectionalStreamBuilder(url, Callback(c), executor).setHttpMethod(method)
         for ((name, value) in headers) {
             builder.addHeader(name, value)
+        }
+        if (engine.options.reportMetrics) {
+            builder.addRequestAnnotation(CallTag(callId))
         }
         c.stream = builder.build()
         // Throws on a method or header Cronet rejects, such as a value with a line break. The call is registered only
@@ -437,11 +473,38 @@ class CronetBridge(
 
     private fun headerPairs(headers: List<Map.Entry<String, String>>) = headers.map { listOf(it.key, it.value) }
 
+    private fun metricsEvent(callId: Int, info: RequestFinishedInfo): Map<String, Any?> {
+        val m = info.metrics
+        return mapOf(
+            "callId" to callId,
+            "type" to "metrics",
+            "protocol" to info.responseInfo?.negotiatedProtocol,
+            // false both for a new connection and for no connection at all; only a connect start tells them apart.
+            "reusedConnection" to when {
+                m.socketReused -> true
+                m.connectStart != null -> false
+                else -> null
+            },
+            // Any sign the call had a connection: a reused one, a connect that finished, or a request that went out.
+            "connected" to
+                (m.socketReused || m.connectEnd != null || m.sendingStart != null || info.responseInfo != null),
+            "durationMs" to m.totalTimeMs?.toDouble(),
+            "dnsMs" to milliseconds(m.dnsStart, m.dnsEnd),
+            "connectMs" to milliseconds(m.connectStart, m.connectEnd),
+            "tlsMs" to milliseconds(m.sslStart, m.sslEnd),
+        )
+    }
+
+    // The milliseconds from [start] to [end], or null unless both happened.
+    private fun milliseconds(start: Date?, end: Date?): Double? =
+        if (start == null || end == null) null else maxOf(0L, end.time - start.time).toDouble()
+
     // Cronet catches exceptions from these methods itself: one from onStreamReady, onResponseHeadersReceived or
     // onReadCompleted fails the stream (onFailed, with a CallbackException), and one from a final callback is logged.
     private inner class Callback(private val c: Call) : BidirectionalStream.Callback() {
         override fun onStreamReady(stream: BidirectionalStream) {
             c.ready = true
+            c.readyAt = System.nanoTime()
             drain(c)
         }
 
@@ -453,6 +516,7 @@ class CronetBridge(
                 "status" to info.httpStatusCode,
                 "protocol" to info.negotiatedProtocol,
                 "headers" to headerPairs(info.allHeadersAsList),
+                "setupMs" to ((c.readyAt ?: System.nanoTime()) - c.started) / 1e6,
             ))
             stream.read(ByteBuffer.allocateDirect(READ_BUFFER_BYTES))
         }
