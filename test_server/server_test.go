@@ -475,3 +475,98 @@ func TestAltSvcOnlyOnTCPResponses(t *testing.T) {
 		}
 	}
 }
+
+// resumedRecorder keeps the X-Remote-Addr and X-TLS-Resumed of every response it carried.
+type resumedRecorder struct {
+	next http.RoundTripper
+
+	mu      sync.Mutex
+	addrs   []string
+	resumed []string
+}
+
+func (p *resumedRecorder) RoundTrip(req *http.Request) (*http.Response, error) {
+	res, err := p.next.RoundTrip(req)
+	if err == nil {
+		p.mu.Lock()
+		p.addrs = append(p.addrs, res.Header.Get("X-Remote-Addr"))
+		p.resumed = append(p.resumed, res.Header.Get("X-TLS-Resumed"))
+		p.mu.Unlock()
+	}
+	return res, err
+}
+
+// A client that dials a second connection with a ticket from its first resumes TLS, over both HTTP/2 and HTTP/3, and
+// the server says so in X-TLS-Resumed. The URLSession tests rely on the header to tell whether a fresh connection
+// resumed.
+func TestTLSResumedHeader(t *testing.T) {
+	dir := t.TempDir()
+	cert, err := writeCertificates(dir, []string{"localhost", "127.0.0.1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	caDER, err := os.ReadFile(filepath.Join(dir, "ca.der"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ca, err := x509.ParseCertificate(caDER)
+	if err != nil {
+		t.Fatal(err)
+	}
+	roots := x509.NewCertPool()
+	roots.AddCert(ca)
+	handler := protocolHeaders(newElizaMux(), "")
+
+	tcp, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h2 := &http.Server{Handler: handler, TLSConfig: newTLSConfig(cert)}
+	go func() { _ = h2.ServeTLS(tcp, "", "") }()
+	t.Cleanup(func() { _ = h2.Close() })
+
+	udp, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h3 := newHTTP3Server(handler, newTLSConfig(cert), quicConfig(30*time.Second, 5*time.Second))
+	go func() { _ = h3.Serve(udp) }()
+	t.Cleanup(func() { _ = h3.Close() })
+
+	for _, tc := range []struct {
+		name         string
+		addr         string
+		newTransport func(*tls.Config) (http.RoundTripper, func())
+	}{
+		{"HTTP/2", tcp.Addr().String(), func(c *tls.Config) (http.RoundTripper, func()) {
+			tr := &http.Transport{TLSClientConfig: c, ForceAttemptHTTP2: true}
+			return tr, tr.CloseIdleConnections
+		}},
+		{"HTTP/3", udp.LocalAddr().String(), func(c *tls.Config) (http.RoundTripper, func()) {
+			tr := &http3.Transport{TLSClientConfig: c}
+			return tr, func() { _ = tr.Close() }
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tlsConfig := &tls.Config{RootCAs: roots, ClientSessionCache: tls.NewLRUClientSessionCache(8)}
+			recorder := &resumedRecorder{}
+			for i := range 2 {
+				// A transport per call, so each dials its own connection; they share the session cache.
+				transport, closeTransport := tc.newTransport(tlsConfig)
+				recorder.next = transport
+				client := elizav1connect.NewElizaServiceClient(
+					connect.NewClient(connecthttp.NewTransport(&http.Client{Transport: recorder}, "https://"+tc.addr)))
+				if _, err := client.Say(timeoutContext(t), &elizav1.SayRequest{Sentence: fmt.Sprint(i)}); err != nil {
+					t.Fatal(err)
+				}
+				closeTransport()
+			}
+			if recorder.addrs[0] == recorder.addrs[1] {
+				t.Fatalf("both calls on %s", recorder.addrs[0])
+			}
+			if got, want := recorder.resumed, []string{"false", "true"}; fmt.Sprint(got) != fmt.Sprint(want) {
+				t.Errorf("X-TLS-Resumed = %v, want %v", got, want)
+			}
+		})
+	}
+}
